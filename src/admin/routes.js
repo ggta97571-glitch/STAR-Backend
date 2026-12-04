@@ -98,7 +98,7 @@ const startedAt = new Date().toISOString();
 const profileIds = ["profile0", "metadata", "theater0", "outpost0", "collection_book_people0", "collection_book_schematics0"];
 
 function backendVersion() {
-  // A launcher install that lost its package.json still runs (CoreV2 #344's backend log): show no version, don't fail.
+  // A launcher install that lost its package.json still runs (STAR Backend log): show no version, don't fail.
   let version = null;
   try {
     version = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version ?? null;
