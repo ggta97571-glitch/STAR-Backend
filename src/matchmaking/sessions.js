@@ -1,0 +1,448 @@
+import crypto from "node:crypto";
+import { log } from "../log.js";
+import { allowsHosting, createNetwork, isLoopback, normalizeAddress, requestAddress } from "../network.js";
+import { reservationsOf } from "./custom-servers.js";
+import { regionAllowsAddress, regionOf, servedRegions } from "./regions.js";
+import { saveTheWorldPlaylist, serverHosts } from "./server-modes.js";
+
+// Every key the client's session parser requires (OnlineSessionJsonMcp, sub_37F59F0): a session missing one is dropped
+// with "Unable to read session settings!". buildUniqueId is read as a string.
+const settingDefaults = {
+  maxPublicPlayers: 0,
+  maxPrivatePlayers: 0,
+  shouldAdvertise: true,
+  allowJoinInProgress: true,
+  isDedicated: true,
+  usesStats: false,
+  allowInvites: false,
+  usesPresence: false,
+  allowJoinViaPresence: false,
+  allowJoinViaPresenceFriendsOnly: false,
+  buildUniqueId: "0",
+  attributes: {}
+};
+
+// openPublicPlayers and openPrivatePlayers aren't taken from the body: they follow the player lists (countOpenSlots).
+const sessionFields = ["ownerId", "ownerName", "serverName", "serverAddress", "serverPort", "sortWeight", ...Object.keys(settingDefaults)];
+
+// A session the server stops heartbeating is gone; the client must never be sent to a dead server.
+const staleAfterMs = 5 * 60 * 1000;
+
+// The game's rejoin check (CoreV2 #510). After login and on returning to the front end, URejoinCheck asks for the
+// sessions the account is registered in (findPlayer); with one, Save the World's lobby offers "Rejoin" ("An existing game
+// session was found", rejoining automatically after 30 s) and the client travels to that session's server. So a session
+// is offered only while its server is still there and its match still on:
+// - its server heartbeats it every HeartbeatInterval ([MCP] OnlineSessionMcp, 30 s unless configured: 7.30 CL-4834550
+//   0x627190; the Cert server alike), so one not heard from for two of them and a margin has a server that has stopped:
+//   crashed, or closed with its players still registered. Its game port may already be a restarted server's that has no
+//   such match ("Can't join game, match isn't ready!"), or nobody's: the client sat on its loading screen until the
+//   travel failed and was offered the same session again;
+// - a match that has ended (EndInternetSession, the session's stop) isn't rejoined (the client's
+//   NoMatchToRejoin_MatchEnded): its players are only still registered until they leave the end screen.
+// Its players leave it when the server unregisters them (they left, or abandoned the rejoin, which the client tells the
+// server) or the session ends.
+const heartbeatIntervalMs = 30_000;
+export const rejoinSilenceMs = 2 * heartbeatIntervalMs + 15_000;
+
+const compare = {
+  EQUAL: (actual, value) => actual === value,
+  NOT_EQUAL: (actual, value) => actual !== value,
+  GREATER_THAN: (actual, value) => actual > value,
+  GREATER_THAN_OR_EQUAL: (actual, value) => actual >= value,
+  LESS_THAN: (actual, value) => actual < value,
+  LESS_THAN_OR_EQUAL: (actual, value) => actual <= value,
+  IN: (actual, value) => Array.isArray(value) && value.includes(actual),
+  NOT_IN: (actual, value) => Array.isArray(value) && !value.includes(actual)
+};
+
+// DISTANCE is the writer's name for EOnlineComparisonOp::Near (sub_3806070): it orders the results by how close the
+// attribute is to the value and drops none. Every search for a session to join in progress sends two: the critical
+// mission tile's FindCriticalMission (sub_646BB0) MMLVL_i and NEEDSSORT_i, the gather search's FindGatheringSession
+// (sub_6473B0) the same pair, FindJIPSession (sub_6477A0) NEEDSSORT_i, each NEEDSSORT_i with the value INT32_MIN (so
+// the session needing the fewest players comes first). A session without the attribute comes after those with it.
+const distance = (session, { key, value }) => {
+  const actual = session.attributes?.[key];
+  return typeof actual === "number" && typeof value === "number" ? Math.abs(actual - value) : Infinity;
+};
+
+// The client searches with REGION_s EQUAL its region (GetRegionId, as Battle Royale's bucket: regions.js), the server
+// registers REGION_s as its -McpRegion= is spelled; both compare as regions. A region the session's server takes
+// (served, the admin panel's server regions: Core-Backend #142) counts as the session's own.
+const regionKey = "REGION_s";
+
+// A criterion type the search doesn't know matches nothing, so the search can never find a session: logged once a type.
+const unknownTypes = new Set();
+function matches(session, { type, key, value }, served = (region) => new Set([region])) {
+  if (type === "DISTANCE") return true;
+  const test = compare[type];
+  if (!test) {
+    if (!unknownTypes.has(type)) {
+      unknownTypes.add(type);
+      log("Matchmaking", `Unknown matchmaking criterion type ${type} (key ${key}): no session matches it`);
+    }
+    return false;
+  }
+  if (key === regionKey) {
+    const own = regionOf(session.attributes?.[key]);
+    const takes = served(own);
+    const asked = (code) => (takes.has(regionOf(code)) ? own : regionOf(code));
+    return test(own, Array.isArray(value) ? value.map(asked) : asked(value));
+  }
+  return test(session.attributes?.[key], value);
+}
+
+// Address helpers live with the network settings; normalizeAddress and isLoopback are also used from here.
+export { isLoopback, normalizeAddress } from "../network.js";
+
+// "" (the Cert server's create body has no address unless -UseLocalIPs) and "0.0.0.0" (its -UseLocalIPs failure value)
+// say nothing about where the server is.
+const usable = (address) => address !== "" && address !== "0.0.0.0";
+
+// A session hosted on another PC (Core-Backend #125) keeps the address its connection came from: what the server writes
+// is its own idea of its address (127.0.0.1, or a private one behind its router), which nobody else could use.
+function apply(session, body) {
+  for (const field of sessionFields) {
+    if (body?.[field] === undefined) continue;
+    if (field === "serverAddress") {
+      const address = normalizeAddress(body.serverAddress);
+      if (usable(address) && !session.remoteHost) session.serverAddress = address;
+    } else {
+      session[field] = body[field];
+    }
+  }
+  session.buildUniqueId = String(session.buildUniqueId);
+}
+
+// Players come and go only through /{id}/players (RegisterPlayers adds, UnregisterPlayers removes).
+const players = (session) => [...session.publicPlayers, ...session.privatePlayers];
+
+// Everyone who has been on the session: the players registered now and every account the connection key was fetched for
+// (the client for itself and the server for each player joining), which stays after they unregister.
+export const sessionMembers = (session) => [...new Set([...Object.keys(session.keys), ...players(session)])];
+const currentPlayers = (session) => players(session).length;
+
+// The custom matchmaking key (#186) of the match a player is playing, null for a public match or a player on no session.
+// The gameserver's reports name no session (CoreV2's recordresults has its own match id, UpdateQuests only the progress),
+// so the player's session is the one they are registered on now, else the latest they were on (as their keys stay).
+export function customKeyOf(sessions, accountId) {
+  const latest = (list) => list.sort((a, b) => Date.parse(b.lastUpdated) - Date.parse(a.lastUpdated))[0];
+  const live = sessions?.list?.() ?? [];
+  const session = latest(live.filter((entry) => players(entry).includes(accountId)))
+    ?? latest(live.filter((entry) => sessionMembers(entry).includes(accountId)));
+  return session?.customKey ?? null;
+}
+
+// Whether a player's match gives no challenge progress, season XP or V-Bucks: a custom matchmaking key's match while the
+// admin panel's "Custom matches give no challenge progress or rewards" (settings.customMatchNoRewards) is on, its
+// default. Epic's custom matches gave none.
+export function rewardlessMatch(sessions, settings, accountId) {
+  return settings?.customMatchNoRewards !== false && customKeyOf(sessions, accountId) !== null;
+}
+
+// The open slots follow the lists: each list's maximum less the players in it. The server checks the counts it gets back
+// against its own ("OSS: Open slots count mismatch").
+function countOpenSlots(session) {
+  session.openPublicPlayers = Math.max(0, session.maxPublicPlayers - session.publicPlayers.length);
+  session.openPrivatePlayers = Math.max(0, session.maxPrivatePlayers - session.privatePlayers.length);
+}
+
+// Game sessions the gameservers register (OnlineSubsystemMcp's /api/matchmaking/session API), kept in memory:
+// a server re-registers after a backend restart. regionFallback: whether a search for a region with no server searches
+// every region (the admin panel's setting, asked each search; Core-Backend #123). serverRegions: the admin panel's
+// server regions, asked each search (#142).
+// regionHostingIps and customServers (Core-Backend #227): the admin panel's, asked each search. A search finds neither a
+// session whose server's IP isn't one of its region's hosting IPs (listed after it registered) nor one on a custom
+// matchmaking server, which never takes public players. serverModes (#227, server-modes.js): the admin panel's server game
+// modes, asked each search. The search is Save the World's (its missions' FORTEMPTY and FORTPVE sessions; Battle Royale's
+// servers take their matches from the matchmaking service), so it finds no session of a server whose game modes leave Save
+// the World out, by the IP the session was registered from and its game port. A Battle Royale session (FORTATHENA) is the
+// matchmaking service's to place, and stays as it was.
+const battleRoyaleGameMode = "FORTATHENA";
+export function createSessionStore({ regionFallback: fallsBack = () => true, serverRegions = () => [], regionHostingIps = () => ({}), customServers = () => [],
+  serverModes = () => [] } = {}) {
+  const sessions = new Map();
+  const served = (region) => servedRegions(region, serverRegions());
+  const hostsSaveTheWorld = (session) => session.attributes?.GAMEMODE_s === battleRoyaleGameMode
+    || serverHosts(session.sourceAddress, session.serverPort, saveTheWorldPlaylist, serverModes());
+  const searchable = (session) => regionAllowsAddress(session.attributes?.[regionKey], session.sourceAddress, regionHostingIps())
+    && reservationsOf(session.sourceAddress, customServers()).length === 0 && hostsSaveTheWorld(session);
+  // Called after every change a search can see (a session made, updated, filled, emptied, started or ended).
+  const watchers = new Set();
+  const changed = () => {
+    for (const watcher of [...watchers]) watcher();
+  };
+
+  function live() {
+    const now = Date.now();
+    for (const [id, session] of sessions) {
+      if (now - Date.parse(session.lastUpdated) > staleAfterMs) sessions.delete(id);
+    }
+    return [...sessions.values()];
+  }
+
+  const touch = (session) => { session.lastUpdated = new Date().toISOString(); };
+
+  return {
+    // connectionAddress: where the create request came from, the server's address when its body names none.
+    // hostAccountId: the account the create request was made with, the gameserver's own (the Cert server's body leaves
+    // ownerId empty). remoteHost: the request came from another PC, a Trusted Hosting IP (Core-Backend #125), whose
+    // address the session is then handed out with, whatever its body says. build: the changelist the create request's
+    // User-Agent names, the gameserver's own build (its OnlineSubsystemMcp's requests name it).
+    create(body, connectionAddress = "", hostAccountId = "", { remoteHost = false, build = "" } = {}) {
+      const session = {
+        id: crypto.randomBytes(16).toString("hex"),
+        ownerId: "", ownerName: "", serverName: "", serverAddress: "", serverPort: 0,
+        ...structuredClone(settingDefaults),
+        openPublicPlayers: 0, openPrivatePlayers: 0, sortWeight: 0,
+        publicPlayers: [], privatePlayers: [],
+        started: false,
+        // Core's: its match has ended (setStarted), so it isn't offered for rejoin (CoreV2 #510).
+        ended: false,
+        keys: {},
+        zoneDifficulty: "",
+        hostAccountId: String(hostAccountId ?? ""),
+        remoteHost: Boolean(remoteHost),
+        // Which PC hosts it: "local" for this one, else the other PC's address.
+        hostAddress: remoteHost ? normalizeAddress(connectionAddress) : "local",
+        // The IP the create request came from, this PC's too (127.0.0.1): what the admin panel's region hosting IPs and
+        // custom matchmaking servers are matched against (Core-Backend #227).
+        sourceAddress: normalizeAddress(connectionAddress),
+        hostBuild: String(build ?? ""),
+        // Core's: the custom matchmaking key (#186) of the match the matchmaking service last gave the session, null
+        // for a public one (setCustomKey).
+        customKey: null
+      };
+      if (session.remoteHost) session.serverAddress = session.hostAddress;
+      apply(session, body);
+      if (!usable(session.serverAddress)) session.serverAddress = normalizeAddress(connectionAddress);
+      countOpenSlots(session);
+      touch(session);
+      // A gameserver account runs one server on a PC, which hosts one session: one it made there before is from a server
+      // that has since exited (the launcher restarts a crashed one under the same account), and must not be matched any
+      // more. Another PC's launcher names its servers the same way (CoreServer1, ...): its sessions are its own.
+      if (session.hostAccountId) {
+        for (const [id, previous] of sessions) {
+          if (previous.hostAccountId === session.hostAccountId && previous.hostAddress === session.hostAddress) sessions.delete(id);
+        }
+      }
+      sessions.set(session.id, session);
+      changed();
+      return session;
+    },
+
+    get(id) {
+      live();
+      return sessions.get(id);
+    },
+
+    update(id, body) {
+      const session = this.get(id);
+      if (!session) return undefined;
+      apply(session, body);
+      countOpenSlots(session);
+      touch(session);
+      changed();
+      return session;
+    },
+
+    // RegisterPlayers {publicPlayers, privatePlayers}: the players joining, by whether they were invited.
+    addPlayers(id, body) {
+      const session = this.get(id);
+      if (!session) return undefined;
+      for (const list of ["publicPlayers", "privatePlayers"]) {
+        for (const accountId of Array.isArray(body?.[list]) ? body[list].map(String) : []) {
+          if (!players(session).includes(accountId)) session[list].push(accountId);
+        }
+      }
+      countOpenSlots(session);
+      touch(session);
+      changed();
+      return session;
+    },
+
+    // UnregisterPlayers: a JSON array of the players leaving.
+    removePlayers(id, accountIds) {
+      const session = this.get(id);
+      if (!session) return undefined;
+      const leaving = new Set((Array.isArray(accountIds) ? accountIds : []).map(String));
+      session.publicPlayers = session.publicPlayers.filter((accountId) => !leaving.has(accountId));
+      session.privatePlayers = session.privatePlayers.filter((accountId) => !leaving.has(accountId));
+      countOpenSlots(session);
+      touch(session);
+      changed();
+      return session;
+    },
+
+    list() {
+      return live();
+    },
+
+    heartbeat(id) {
+      const session = this.get(id);
+      if (session) touch(session);
+      return session;
+    },
+
+    // Core's: the difficulty row the session's zone is played at, world/validate's reply and then each ModifyMission.
+    setZoneDifficulty(id, rowName) {
+      const session = this.get(id);
+      if (session) session.zoneDifficulty = rowName;
+      return session;
+    },
+
+    // Core's: the custom matchmaking key of the match the session was given (the matchmaking service's AssignMatch), null
+    // for a public match. Each match the session is given sets it again.
+    setCustomKey(id, customKey) {
+      const session = this.get(id);
+      if (session) session.customKey = customKey || null;
+      return session;
+    },
+
+    // StartInternetSession and EndInternetSession: a session stopped after it started has ended its match (Core's ended,
+    // which the rejoin check reads: rejoinable).
+    setStarted(id, started) {
+      const session = this.get(id);
+      if (session) {
+        session.ended = Boolean(session.started && !started);
+        session.started = started;
+        touch(session);
+        changed();
+      }
+      return session;
+    },
+
+    // A session that ends takes its players with it, which the launcher's presence (core/presence.js) waits for.
+    remove(id) {
+      const removed = sessions.delete(id);
+      if (removed) changed();
+      return removed;
+    },
+
+    // Whether a search asks for a region no server of its build is in at all: {region} (null for "NONE"), or null.
+    // Such a search leaves its region out, so the player plays in another region instead of finding nothing however
+    // long they wait (Core-Backend #121). With the fallback off it never does: the player finds only their region's
+    // servers (#123).
+    regionFallback(request) {
+      if (!fallsBack()) return null;
+      const wanted = (Array.isArray(request?.criteria) ? request.criteria : []).find(({ type, key }) => type === "EQUAL" && key === regionKey);
+      if (!wanted) return null;
+      const region = regionOf(wanted.value);
+      const sameBuild = (session) => request?.buildUniqueId === undefined || String(request.buildUniqueId) === session.buildUniqueId;
+      return live().some((session) => sameBuild(session) && searchable(session) && served(regionOf(session.attributes?.[regionKey])).has(region)) ? null : { region };
+    },
+
+    // matchMakingRequest: {criteria: [{type, key, value}], requireDedicated, maxCurrentPlayers, minCurrentPlayers,
+    // openPlayersRequired, excludePlayers, buildUniqueId, maxResults}. Criteria keys are attribute keys like REGION_s.
+    search(request) {
+      const excluded = new Set((request?.excludePlayers ?? []).map(String));
+      const anyRegion = this.regionFallback(request) !== null;
+      const criteria = (Array.isArray(request?.criteria) ? request.criteria : []).filter(({ key }) => !(anyRegion && key === regionKey));
+      const nearness = criteria.filter(({ type }) => type === "DISTANCE");
+      const results = live().filter((session) => {
+        if (request?.requireDedicated && !session.isDedicated) return false;
+        if (!searchable(session)) return false;
+        if (request?.buildUniqueId !== undefined && String(request.buildUniqueId) !== session.buildUniqueId) return false;
+        const current = currentPlayers(session);
+        if (Number.isFinite(request?.maxCurrentPlayers) && current > request.maxCurrentPlayers) return false;
+        if (Number.isFinite(request?.minCurrentPlayers) && current < request.minCurrentPlayers) return false;
+        if (Number.isFinite(request?.openPlayersRequired) && session.openPublicPlayers < request.openPlayersRequired) return false;
+        if (players(session).some((id) => excluded.has(id))) return false;
+        return criteria.every((criterion) => matches(session, criterion, served));
+      });
+      // The DISTANCE criteria first, in the order sent; then the most recently heard from: a server that stopped
+      // heartbeating may be gone (its session is only dropped after staleAfterMs), and the client joins the first one
+      // that takes its reservation.
+      const byNearness = (a, b) => {
+        for (const criterion of nearness) {
+          const [da, db] = [distance(a, criterion), distance(b, criterion)];
+          if (da !== db) return da < db ? -1 : 1;
+        }
+        return 0;
+      };
+      results.sort((a, b) => byNearness(a, b) || b.sortWeight - a.sortWeight || b.lastUpdated.localeCompare(a.lastUpdated));
+      return results.slice(0, Number.isFinite(request?.maxResults) ? request.maxResults : results.length);
+    },
+
+    // listener runs after each change a search can see; the returned function stops it.
+    watch(listener) {
+      watchers.add(listener);
+      return () => watchers.delete(listener);
+    },
+
+    // The live sessions a gameserver account created.
+    hostedBy(accountId) {
+      return accountId ? live().filter((session) => session.hostAccountId === accountId) : [];
+    },
+
+    findPlayer(accountId) {
+      return live().filter((session) => players(session).includes(accountId));
+    },
+
+    // The sessions the rejoin check is offered (findPlayer's answer, CoreV2 #510): the account's, while its server still
+    // heartbeats and its match hasn't ended (rejoinSilenceMs). withheld(session, reason) hears each one left out.
+    rejoinable(accountId, withheld = () => {}) {
+      const now = Date.now();
+      return this.findPlayer(accountId).filter((session) => {
+        const silentMs = now - Date.parse(session.lastUpdated);
+        if (session.ended) withheld(session, "its match has ended");
+        else if (silentMs > rejoinSilenceMs) withheld(session, `its server hasn't been heard from for ${Math.round(silentMs / 1000)} s`);
+        else return true;
+        return false;
+      });
+    },
+
+    // The AES key the client and server encrypt their connection with (FAESHandlerComponent wants 32 bytes).
+    key(id, accountId) {
+      const session = this.get(id);
+      if (!session) return undefined;
+      session.keys[accountId] ??= crypto.randomBytes(32).toString("base64");
+      return session.keys[accountId];
+    }
+  };
+}
+
+// What the client parses (OnlineSessionJsonMcp): the settings, the session info and the open slot counts.
+// viewer: the request it goes to. A server on this machine registers as 127.0.0.1 (or a private address), which a
+// client on another machine can't reach: it gets an address of this machine it can reach instead (network.js
+// serverAddressFor: the address it reached the backend on, or for a player on the internet the configured
+// publicAddress or the IP it typed), the server being here.
+const defaultNetwork = createNetwork();
+// A session hosted on another PC (Core-Backend #125) is handed out with that PC's address as it is: this machine's
+// addresses would send the player to the wrong PC.
+export function sessionJson(session, viewer, network = defaultNetwork) {
+  const { keys, zoneDifficulty, hostAccountId, remoteHost, hostAddress, hostBuild, sourceAddress, customKey, ended, ...json } = session;
+  if (!remoteHost) json.serverAddress = network.serverAddressFor(json.serverAddress, viewer);
+  return json;
+}
+
+// Whether a request may change a session, or take its matchmaking ticket: this PC may change any; another PC only the
+// sessions it registered itself, and only while it is still a Trusted Hosting IP. allowedHostingIps: the admin panel's.
+// The address is the request's (network.js requestAddress: through the reverse proxy only in proxy mode).
+export function managesSession(session, req, allowedHostingIps) {
+  const address = requestAddress(req);
+  if (isLoopback(address)) return true;
+  return Boolean(session?.remoteHost) && session.hostAddress === normalizeAddress(address) && allowsHosting(address, allowedHostingIps);
+}
+
+// The launcher's view (Launcher-Plan "Game sessions"): who runs each session, who is in it and what it hosts.
+export function sessionSummary(session) {
+  return {
+    id: session.id,
+    ownerId: session.ownerId,
+    ownerName: session.ownerName,
+    serverName: session.serverName,
+    serverAddress: session.serverAddress,
+    serverPort: session.serverPort,
+    remoteHost: Boolean(session.remoteHost),
+    gameMode: session.attributes?.GAMEMODE_s ?? "",
+    region: session.attributes?.REGION_s ?? "",
+    beaconPort: session.attributes?.BEACONPORT_i ?? 0,
+    publicPlayers: [...session.publicPlayers],
+    privatePlayers: [...session.privatePlayers],
+    currentPlayers: currentPlayers(session),
+    maxPlayers: session.maxPublicPlayers + session.maxPrivatePlayers,
+    started: session.started,
+    lastUpdated: session.lastUpdated
+  };
+}
+

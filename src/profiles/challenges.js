@@ -1,0 +1,993 @@
+import crypto from "node:crypto";
+import { inBuild } from "../builds/context.js";
+import { athenaChallengeBundles, athenaChallengeSchedules, athenaSeason, getAthenaQuest } from "../gamedata/athena.js";
+import { log } from "../log.js";
+import { seasonHistoryStart, seasonMoment } from "../store/itemshop.js";
+import { eventDaysOf } from "../events/fourteendays.js";
+import { giveGiftBox } from "./giftboxes.js";
+import { findItem } from "./items.js";
+import { isOriginalOwner } from "./origins.js";
+import { grantVariantToken, missingVariantTokens } from "./variants.js";
+
+// Season 3's challenges (3.0, CL-3901517): the Battle Pass's weekly challenges and the tier challenges, in challenge
+// bundles (tools/extractor: athena.json challengeSchedules, challengeBundles). AthenaSeason3's tier rewards grant the
+// schedules: ChallengeBundleSchedule:Season3_Challenge_Schedule with the Battle Pass (tier 1), Season3_Tier_2_Schedule
+// at free tier 2 and Season3_Tier_100_Schedule at tier 100. A schedule (UFortChallengeBundleScheduleDefinition) unlocks
+// its bundles by its entries' UnlockType: OnScheduleGranted at once, DaysSinceEventStart (Week 2 to 9, 7 to 56 days)
+// once that many days of the season have passed. 3.1 (CL-3915963) adds Week 10 (S3_Week10_QuestBundle, 63 days: 26
+// April on the replay) and a sixth quest to Week 9 (topUpBundle); its other weeks are 3.0's. A bundle (UFortChallengeBundleItemDefinition) brings its quests
+// (AthenaChallengeBundleQuest, bGrantWithBundle) and, once CompletionThreshold of them are done, its CompletionRewards
+// (4,000 season XP a week; Tier 100's the Carbide glider, Glider_ID_017_Assassin).
+//
+// As Epic's athena profile kept them (the 3.0 client reads the schedule's granted_bundles and unlock_epoch):
+// - ChallengeBundleSchedule:<id> {unlock_epoch, max_level_bonus, level, item_seen, xp, favorite, granted_bundles: [the
+//   bundles' item ids]};
+// - ChallengeBundle:<id> {has_unlock_by_completion, num_quests_completed, level, grantedquestinstanceids: [the quests'
+//   item ids], item_seen, max_allowed_bundle_level, num_granted_bundle_quests, max_level_bonus,
+//   challenge_bundle_schedule_id, num_progress_quests_completed, xp, favorite};
+// - each quest's challenge_bundle_id, its bundle's item id.
+// Days count on Season 3's replay (store/itemshop.js seasonMoment: day 1 is 22 February 2018), and unlock_epoch is the
+// replay's day 1, so the challenges tab's "unlocks in" countdowns read as the replay's, unless the admin picks other
+// unlock dates (#219, weekPlan). A bundle once given stays when the
+// replay starts over. The quests are done as Epic's were, their Battle Stars paid at once (athena.js completeQuest).
+const dayMs = 24 * 60 * 60 * 1000;
+const typeOf = (templateId) => String(templateId).split(":")[0].toLowerCase();
+const idOf = (templateId) => String(templateId).split(":")[1]?.toLowerCase();
+
+const heldOf = (profile, type) => Object.entries(profile.items).filter(([, item]) => typeOf(item.templateId) === type);
+const heldSchedule = (profile, scheduleId) => heldOf(profile, "challengebundleschedule").find(([, item]) => idOf(item.templateId) === scheduleId);
+const heldBundle = (profile, bundleId) => heldOf(profile, "challengebundle").find(([, item]) => idOf(item.templateId) === bundleId);
+
+// How many days into the season its replay is now, and the replay's day 1 (the client's unlock_epoch).
+function replayDays(now) {
+  const season = athenaSeason()?.seasonNumber ?? 1;
+  const into = seasonMoment(now, null, season).getTime() - seasonHistoryStart(season);
+  return { days: Math.max(0, Math.floor(into / dayMs)), epoch: new Date(now.getTime() - into).toISOString() };
+}
+
+// The season's start for the client's countdowns to the locked weeks (Core-Backend #207): the calendar's client-events
+// state's seasonBegin (FFortClientEventsState::SeasonBegin, +0x158). 3.0's challenges tab shows a week that isn't in the
+// profile yet as UFortChallengeBundleInfo::IsUnlocked's (0x26E0410) "Unlocks in {0}" (FortChallengeBundleInfo_
+// TimeLeftBeforeUnlock): its DaysSinceEventStart UnlockValue in days less the time since SeasonBegin (0x9AE190: the
+// calendar's now less SeasonBegin), so without one every week read "Unlocks in" nothing. By the original dates it is the
+// replay's day 1: Season 3 began on 22 February 2018 and its weeks unlocked on the Thursdays after (Week 2 on 1 March to
+// Week 9 on 19 April, 3.0's Season3_Challenge_Schedule's 7 to 56 days), so on the replay each week shows the day it came
+// out. The admin's other unlock modes move it (weekPlan). The schedules' unlock_epoch is the same. Null for a build
+// without challenge schedules.
+export const challengeSeasonBegin = (now = new Date()) => (Object.keys(athenaChallengeSchedules()).length ? weekPlan(now).begin : null);
+
+// The admin panel's weekly challenge settings (Core-Backend #207, #219), settings challengeUnlock.season<N>:
+// - mode "original": each week on its day of the season's replay (the schedule's DaysSinceEventStart);
+// - mode "interval": Week 1 on startDate ("YYYY-MM-DD") at startTime ("HH:MM", UTC, 00:00 by default), each next week intervalDays later;
+// - mode "manual": the first manualWeeks weeks, now;
+// - weeksAvailable: the weeks past it stay locked whatever the mode.
+// "Unlock all weeks now" is manual with every week. Before #219 it was settings challengesAllUnlocked, still read for a
+// season without settings of its own. A player gets the weeks at their next login (settleChallengeSchedules).
+let settingsProvider = () => undefined;
+export function configureChallenges(provider) {
+  settingsProvider = typeof provider === "function" ? provider : () => provider;
+}
+export const challengeModes = ["original", "interval", "manual"];
+
+// Challenges that cannot be completed on the builds that give them, which the admin panel can complete for players
+// (Core-Backend #269, settings completeBrokenChallenges, off by default). ONLY challenges that were reported and checked
+// to be impossible to complete belong here, each with its issue and the builds it is broken on:
+// - Quest_BR_Watch_Replay, "Watch a Match Replay" (Season 4 week 3): its objective battlepass_athena_watch_replay counts
+//   the stat revive_athena_player, a placeholder row (a RevivePlayer stat), and no client code reports a watched replay,
+//   so watching one never moves it (reviving a teammate does). In 4.0 and 4.1 (week 3 gives it); 4.2 keeps the
+//   definition but no bundle gives it.
+// - Quest_BR_Visit_ScavengerHunt_StormCircles, "Visit the center of different Storm Circles in a single match" (Season 4
+//   week 4): in 4.0 and 4.1 its objective counts visit_location_animal_building_crab, the crab building visit borrowed as
+//   a placeholder, and the storm circle item it asks for does not exist in those builds. 4.2 counts its own stat,
+//   touch_scavengerhunt_stormcircles, so it is not listed.
+// - Quest_BR_Score_Goals, "Score a goal on different pitches" (Season 4 week 7, Core-Backend #287): in 4.0, 4.1 and 4.2
+//   it has one objective, battlepass_athena_score_goals_01 (count 1), on the placeholder stat revive_athena_player (a
+//   RevivePlayer row, context Athena.Playlist), while its ObjectiveCompletionCount is 5, so it can never get past 1/5,
+//   and that one only by reviving a teammate. No goal is reported: the builds' SDKs have no soccer class and the pitches'
+//   quest stats came with a later build.
+// 4.4 (CL-4132537; 4.4.0 and 4.4.1 play on its data) fixes the ones its bundles still give, so none is listed for it:
+// - Score a goal on different pitches (week 7) has seven objectives, one per pitch (battlepass_athena_score_goals_01 to
+//   07, on the Custom stats scoregoal_location_pitch_01 to 07), five of them to complete: the pitches' own stats, which
+//   the gameserver reports, as 4.4's notes' soccer stadium and balls came with them.
+// - Minigun or Light Machine Gun Eliminations (week 5): its stat row now wants Weapon.Ranged.Minigun or
+//   Weapon.Ranged.LMG, which 4.4's WID_Assault_LMG_Athena_* (Weapon.Ranged.Minigun) and WID_Assault_LMGSAW_Athena_*
+//   (Weapon.Ranged.LMG) carry. Minigun Eliminations' row wants Weapon.Ranged.Minigun too; Damage with a Minigun's still
+//   wants Weapon.Ranged.Heavy.Minigun, which no 4.4 item carries, but no 4.4 bundle gives either of those two.
+// - Watch a Match Replay is in no 4.4 bundle, and the Storm Circles visit counts its own stat, as on 4.2.
+// 4.5 (CL-4166199; CL-4159770 plays on its data) lists none either. Its weeks 9 and 10 are revised and count their own
+// stats: Ride a Shopping Cart now counts use_vehicle_shoppingcart (4.4's counted the vending machines' interact row), Visit
+// different craters in a single match the nine visit_location_meteor_crater rows (4.4's the taco shops'), and the new
+// mountain summits visit (quest_br_visit_namedlocations_singlematch) its own visit rows; Pass through rings
+// (quest_br_skydive_rings) now needs all 20 of its rings (no ObjectiveCompletionCount). None is tied to a placeholder.
+// 5.0 (CL-4214610; CL-4204761 plays on its data), checked: of Season 5's 70 weekly challenges one is unfinished in its paks,
+// Quest_BR_Destroy_SpecificTargets (week 3's, a Battle Pass one): its name and objective read "TBD" and its objective counts
+// visit_location_animal_building_crab, the crab building visit borrowed as a placeholder (as 4.0's Storm Circles one,
+// CoreV2 #299), so nothing about it says what to destroy and no target of its own exists in 5.0. Its week came on 26 July,
+// with 5.10. The rest count their own stats: the Custom ones (open_supply_llama, scorebasket_location_basket_01 to 10,
+// touch_flamingrings_vehicle, use_item_riftportal, scorehole_location_green_01 to 07, complete_timed_trial_01 to 07,
+// use_scavengerhunt_danceoff) are the gameserver's to report, and Minigun or Light Machine Gun Eliminations (week 6)
+// wants Weapon.Ranged.Minigun or Weapon.Ranged.LMG, which 5.0's LMGs carry, as on 4.4.
+export const brokenChallenges = [
+  { quest: "quest_br_watch_replay", title: "Watch a Match Replay", issue: "Core-Backend #269", url: "https://github.com/PongooDev/Core-Backend/issues/269",
+    builds: ["4039451", "4053532"], reason: "Its objective is tied to the placeholder stat revive_athena_player and no client code reports a watched replay." },
+  { quest: "quest_br_visit_scavengerhunt_stormcircles", title: "Visit the center of different Storm Circles in a single match", issue: "CoreV2 #299",
+    url: "https://github.com/PongooDev/CoreV2/issues/299", builds: ["4039451", "4053532"],
+    reason: "Its objective uses the borrowed stat visit_location_animal_building_crab and the item it asks for does not exist in the build." },
+  // 4.2 (CL-4072250), CoreV2 #318: the stat rows of AthenaObjectiveStatTable want Weapon.Ranged.Heavy.Minigun (the LMG one
+  // also accepts Weapon.Ranged.Heavy.LMG) among the killing weapon's tags, and the build's Minigun and LMG items
+  // (WID_Assault_LMG_Athena_*, WID_Assault_LMGSAW_Athena_*) carry only Gameplay.DamageSource.Weapon, Weapon.Ranged.Assault and
+  // a Bacchus.Shoot.* tag, so the stats never count.
+  { quest: "quest_br_eliminate_weapon_minigunlmg", title: "Minigun or Light Machine Gun Eliminations", issue: "CoreV2 #318",
+    url: "https://github.com/PongooDev/CoreV2/issues/318", builds: ["4072250"],
+    reason: "Its stat row killingblow_athena_player_minigunLMG needs the tag Weapon.Ranged.Heavy.Minigun or Weapon.Ranged.Heavy.LMG and no item in the build carries either." },
+  { quest: "quest_br_eliminate_weapon_minigun", title: "Minigun Eliminations", issue: "CoreV2 #318",
+    url: "https://github.com/PongooDev/CoreV2/issues/318", builds: ["4072250"],
+    reason: "Its stat row killingblow_athena_player_minigun needs the tag Weapon.Ranged.Heavy.Minigun and no item in the build carries it." },
+  { quest: "quest_br_damage_minigun", title: "Damage with a Minigun", issue: "CoreV2 #318",
+    url: "https://github.com/PongooDev/CoreV2/issues/318", builds: ["4072250"],
+    reason: "Its stat row damage_athena_player_with_minigun needs the tag Weapon.Ranged.Heavy.Minigun and no item in the build carries it." },
+  { quest: "quest_br_score_goals", title: "Score a goal on different pitches", issue: "Core-Backend #287",
+    url: "https://github.com/PongooDev/Core-Backend/issues/287", builds: ["4039451", "4053532", "4072250"],
+    reason: "It needs 5 objectives done but has one, on the placeholder stat revive_athena_player, and nothing reports a goal." },
+  { quest: "quest_br_destroy_specifictargets", title: "Destroy specific targets (TBD)", issue: "CoreV2 #299", url: "https://github.com/PongooDev/CoreV2/issues/299",
+    builds: ["4204761", "4214610"], reason: "It is unfinished in 5.0's paks: its name and objective read TBD and the objective uses the borrowed stat visit_location_animal_building_crab." },
+  // 6.20 (CL-4497486), Fortnitemares Part 4: damage_athena_deimos_monsterspawner wants a DamageDone.Deimos.Spawner damage
+  // record, and nothing in 6.20's code or data makes one (the pawn's RecordDamage only fills its five built-in groups, and
+  // building damage is recorded only for pieces a player placed). 6.21 (CL-4526925) fixed it in its code and game data
+  // (CoreV2 40dcb906 has the details), so only 6.20 is listed.
+  { quest: "quest_fnm_damage_monsterspawners", title: "Deal damage to Cube Fragments", issue: "CoreV2 40dcb906",
+    url: "https://github.com/PongooDev/CoreV2/commit/40dcb906", builds: ["4497486"],
+    reason: "Its stat damage_athena_deimos_monsterspawner needs a DamageDone.Deimos.Spawner damage record, which nothing in 6.20 creates; 6.21 fixed it." }
+];
+export const completeBrokenChallenges = (settingsValue = settingsProvider()) => settingsValue?.completeBrokenChallenges === true;
+// The list entry for a challenge on a build, when it is one of the broken ones there.
+export const brokenChallengeOf = (questId, build) => brokenChallenges.find((entry) => entry.quest === String(questId).toLowerCase() && entry.builds.includes(String(build)));
+
+const bySeasonDays = (entry) => entry.unlockType === "DaysSinceEventStart";
+// The season's weekly schedule unlocks by days and names no event. 6.20's (CL-4497486) Schedule_Fortnitemares unlocks its
+// Parts 2 to 4 by days too (DaysSinceEventStart 32, 34 and 36) but is an event's (EventName EventFlag.LTM_Fortnitemares),
+// and sorts before the season's: it isn't the weeks the admin panel's challenge settings move (eventPlan).
+const isWeekly = (schedule) => schedule.bundles.some(bySeasonDays) && !schedule.eventName;
+
+// An event's challenges that unlock by days (Core-Backend #345): 6.20's and 6.21's Schedule_Fortnitemares, the
+// Fortnitemares Challenges, Part 1 given with the schedule (OnScheduleGranted) and Parts 2 to 4 at DaysSinceEventStart 32,
+// 34 and 36. How 6.20's challenges tab shows a part that isn't in the profile yet: UFortChallengeBundleInfo's lock reason
+// (0x2E2B5F0) for a DaysSinceEventStart entry is TimeLeftBeforeUnlock with its UnlockValue in days, and the page's
+// ChallengeBundleLockedReasonDisplay formats it (FormatLockedReason, 0x2E22540) with ChallengeBundlePage's
+// GetAthenaEventTime, UFortDateTimeLibrary::GetTimeSinceAthenaSeasonStart: "Unlocks in {0}" for the days less the time
+// since the calendar's seasonBegin, and "Unlocking Soon" once under 13 hours are left (a FTimespan of 13 hours,
+// 0x575D120) or the time has passed. So the game counts the parts from the season's start, as the weeks, and a part
+// stays "Unlocking Soon" until the profile has it. The admin panel's event challenge settings (settings
+// eventChallengeUnlock.<schedule>):
+// - mode "original": each part on its day of the season's replay, the files' days (Schedule_Fortnitemares: 29 October,
+//   31 October and 2 November on Season 6's replay, whose day 1 is 27 September). With the weekly challenges on their
+//   original dates the calendar's seasonBegin is the replay's day 1 too, so the tab counts down to those days. 🟡 The
+//   Fortnite Wiki's Fortnitemares 2018 Challenges dates Parts 2 to 4 on 27, 29 and 31 October; the days are the files'.
+//   With the weeks on another mode the calendar's seasonBegin moves (weekPlan), so the tab's countdown to a part doesn't
+//   match its day and can read "Unlocking Soon" early;
+// - mode "manual": the first manualParts parts, now (the ones given with the schedule always); "Unlock all parts now" is
+//   manual with every part.
+// A player gets them at their next login (settleChallengeSchedules), as the weeks.
+const isEventByDays = (schedule) => Boolean(schedule?.eventName) && schedule.bundles.some(bySeasonDays);
+export const eventChallengeModes = ["original", "manual"];
+// The schedules of the requesting build's data that are an event's and unlock by days (Schedule_Fortnitemares).
+export const eventDaySchedules = () => Object.entries(athenaChallengeSchedules() ?? {}).filter(([, schedule]) => isEventByDays(schedule)).map(([id]) => id);
+// A schedule's parts in order: the ones given with it first, then the rest by their days.
+function eventParts(schedule) {
+  const given = schedule.bundles.filter((entry) => !bySeasonDays(entry));
+  const byDays = schedule.bundles.filter(bySeasonDays).sort((a, b) => a.unlockValue - b.unlockValue);
+  return [...given, ...byDays];
+}
+// The settings of an event schedule, filled in and held to its parts.
+export function eventChallengeUnlock(scheduleId, settingsValue = settingsProvider()) {
+  const schedule = (athenaChallengeSchedules() ?? {})[String(scheduleId).toLowerCase()];
+  const parts = schedule ? eventParts(schedule) : [];
+  const given = parts.filter((entry) => !bySeasonDays(entry)).length;
+  const saved = settingsValue?.eventChallengeUnlock?.[String(scheduleId).toLowerCase()] ?? {};
+  return {
+    mode: eventChallengeModes.includes(saved.mode) ? saved.mode : "original",
+    manualParts: whole(saved.manualParts, given, parts.length, parts.length),
+    totalParts: parts.length,
+    givenParts: given
+  };
+}
+// Which parts of an event schedule are unlocked now and when each unlocks on the replay (null: no date, manual).
+export function eventPlan(scheduleId, now = new Date(), settingsValue = settingsProvider()) {
+  const id = String(scheduleId).toLowerCase();
+  const schedule = (athenaChallengeSchedules() ?? {})[id];
+  const settings = eventChallengeUnlock(id, settingsValue);
+  if (!schedule) return { schedule: id, eventName: null, ...settings, parts: [] };
+  const { days, epoch } = replayDays(now);
+  const parts = eventParts(schedule).map((entry, index) => {
+    const dated = bySeasonDays(entry);
+    const unlocked = !dated || (settings.mode === "manual" ? index < settings.manualParts : days >= entry.unlockValue);
+    const at = dated && settings.mode === "original" ? new Date(Date.parse(epoch) + entry.unlockValue * dayMs).toISOString() : null;
+    return { part: index + 1, bundle: entry.bundle, unlocked, unlocksAt: at, days: dated ? entry.unlockValue : 0 };
+  });
+  return { schedule: id, eventName: schedule.eventName, category: schedule.category ?? null, ...settings, parts };
+}
+// The season's weekly schedule's weeks (Season3_Challenge_Schedule: the one unlocking by days), Week 1 first: each
+// DaysSinceEventStart entry is a week, and the entries given with the schedule (OnScheduleGranted) are Week 1 together.
+// Season 3's has one such entry, S3_Week1_QuestBundle. Season 4's (4.0, CL-4039451) has three: QuestBundle_S4_Cumulative
+// and QuestBundle_S4_ProgressiveA before QuestBundle_S4_Week_001, so counting entries made 12 weeks of its 10 and put
+// Week 1 third (Core-Backend #266). A week is {bundle: its own bundle (the last of Week 1's), bundles, unlockType,
+// unlockValue}.
+function weeklyEntries() {
+  const schedule = Object.values(athenaChallengeSchedules()).find(isWeekly);
+  if (!schedule) return [];
+  const given = schedule.bundles.filter((entry) => !bySeasonDays(entry));
+  const byDays = schedule.bundles.filter(bySeasonDays).sort((a, b) => a.unlockValue - b.unlockValue);
+  const first = given.length ? [{ ...given[given.length - 1], unlockValue: 0, bundles: given.map((entry) => entry.bundle) }] : [];
+  return [...first, ...byDays.map((entry) => ({ ...entry, bundles: [entry.bundle] }))];
+}
+export const challengeWeekCount = () => weeklyEntries().length;
+
+const dateOnly = (value) => (typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) ? value : null);
+const whole = (value, low, high, fallback) => (Number.isInteger(value) ? Math.min(high, Math.max(low, value)) : fallback);
+// The interval mode's start time of day, "HH:MM" (UTC), 00:00 when not set (Core-Backend #380).
+export const timeOnly = (value) => (typeof value === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(value) ? value : null);
+
+// The running season's settings, filled in and held to its weeks.
+export function challengeUnlock(settingsValue = settingsProvider(), now = new Date()) {
+  const total = challengeWeekCount();
+  const saved = settingsValue?.challengeUnlock?.[`season${athenaSeason()?.seasonNumber ?? 1}`];
+  const base = saved ?? (settingsValue?.challengesAllUnlocked === true ? { mode: "manual", manualWeeks: total } : {});
+  return {
+    mode: challengeModes.includes(base.mode) ? base.mode : "original",
+    startDate: dateOnly(base.startDate) ?? replayDays(now).epoch.slice(0, 10),
+    startTime: timeOnly(base.startTime) ?? "00:00",
+    intervalDays: whole(base.intervalDays, 1, 60, 7),
+    manualWeeks: whole(base.manualWeeks, 0, total, total),
+    weeksAvailable: whole(base.weeksAvailable, 1, Math.max(1, total), total),
+    totalWeeks: total
+  };
+}
+export const challengesAllUnlocked = (settingsValue = settingsProvider()) => {
+  const settings = challengeUnlock(settingsValue);
+  return settings.mode === "manual" && settings.manualWeeks >= settings.totalWeeks && settings.weeksAvailable >= settings.totalWeeks;
+};
+
+// Which weeks are unlocked now, when each unlocks (null: no date), and the seasonBegin the client counts down from.
+// The client puts a week at seasonBegin plus its UnlockValue (7 days a week), so seasonBegin is set for the next locked
+// week to read right: by the original dates and every 7 days that is every week; any other interval gets the next week
+// right and the weeks after it read 7 days apart; manual has no dates, its next locked week reads a week from today.
+// changes: when seasonBegin next moves, for the calendar's cacheExpire.
+export function weekPlan(now = new Date(), settingsValue = settingsProvider()) {
+  const settings = challengeUnlock(settingsValue, now);
+  const entries = weeklyEntries();
+  const { days, epoch } = replayDays(now);
+  const valueOf = (i) => (entries[i] && bySeasonDays(entries[i]) ? entries[i].unlockValue : 0);
+  const start = Date.parse(`${settings.startDate}T${settings.startTime}:00Z`);
+  const today = Math.floor(now.getTime() / dayMs) * dayMs;
+  const weeks = entries.map((entry, i) => {
+    const at = i >= settings.weeksAvailable ? null
+      : settings.mode === "original" ? Date.parse(epoch) + valueOf(i) * dayMs
+        : settings.mode === "interval" ? start + i * settings.intervalDays * dayMs : null;
+    const open = i < settings.weeksAvailable && (settings.mode === "manual" ? i < settings.manualWeeks
+      : settings.mode === "interval" ? now.getTime() >= at : !bySeasonDays(entry) || days >= entry.unlockValue);
+    return { week: i + 1, bundle: entry.bundle, bundles: entry.bundles, unlocked: open, unlocksAt: at === null ? null : new Date(at).toISOString() };
+  });
+  const next = weeks.findIndex((week) => !week.unlocked && week.week <= settings.weeksAvailable);
+  let begin = epoch;
+  if (settings.mode === "interval") {
+    const anchor = next >= 0 ? next : Math.max(0, Math.min(settings.weeksAvailable, entries.length) - 1);
+    begin = new Date(start + anchor * settings.intervalDays * dayMs - valueOf(anchor) * dayMs).toISOString();
+  } else if (settings.mode === "manual") {
+    begin = new Date(next >= 0 ? today + 7 * dayMs - valueOf(next) * dayMs : today - valueOf(entries.length - 1) * dayMs).toISOString();
+  }
+  const changes = next < 0 || settings.mode === "original" ? null
+    : settings.mode === "interval" ? new Date(weeks[next].unlocksAt) : new Date(today + dayMs);
+  return { ...settings, weeks, begin, changes };
+}
+
+// The weeks a draft of the season's settings (the admin panel's form, not saved yet) would have (Core-Backend #380): the
+// plan weekPlan makes with the draft over the saved settings, so the panel's table is the backend's own calculation.
+export function previewPlan(draft, now = new Date(), settingsValue = settingsProvider()) {
+  const key = `season${athenaSeason()?.seasonNumber ?? 1}`;
+  return weekPlan(now, { ...settingsValue, challengesAllUnlocked: false, challengeUnlock: { ...settingsValue?.challengeUnlock, [key]: draft } });
+}
+
+// 5.0's (CL-4214610, Season 5) weekly challenges are "split into two sections, free and Battle Pass. The first 3
+// challenges will be available for free while the last 4 are only available if you own the Battle Pass": each week's
+// bundle (QuestBundle_S5_Week_<n>, in Season5_Free_Schedule, which every player gets) marks its last four
+// RequiresBattlePass (athena.json requiresBattlePass). A player without the pass gets the first three; buying it gives
+// the rest of every week held (topUpBundle, at the purchase's settle and every login).
+// 7.10's (CL-4667333) event bundle quests that come DaysFromEventStart (QuestBundle_14DaysOfFortnite's thirteen after its
+// first: the extractor's unlockType and unlockValue) are given once their schedule's event has run that many days
+// (events/fourteendays.js eventDaysOf), at the first quest login after, and stay given; 7.20's QuestBundle_WinterDeimos (the
+// Ice Storm Challenges: two more each day for five days) the same. No other build's data has one.
+const dayUnlocked = ({ unlockType, unlockValue }, eventName, now) => unlockType === "DaysFromEventStart"
+  && (eventDaysOf(eventName, now) ?? -1) >= unlockValue;
+// 10.00's (CL-7704164) Missions (Season10_Mission_Schedule's MissionBundle_S10_*): a quest of the bundle comes once
+// UnlockValue of its quests are done (ChallengesCompletedToUnlock: MissionBundle_S10_01A's fourth at one, its fifth at two),
+// or once the bundle has levelled up UnlockValue times (BundleLevelup: the prestige quests). bundleItem is the held
+// bundle's item (num_quests_completed, level), none for a bundle being given (nothing done, level 0).
+const progressUnlocked = ({ unlockType, unlockValue }, bundleItem) => (unlockType === "ChallengesCompletedToUnlock"
+  ? (bundleItem?.attributes.num_quests_completed ?? 0) >= unlockValue
+  : unlockType === "BundleLevelup" && (bundleItem?.attributes.level ?? 0) >= unlockValue);
+const unlocksByProgress = (bundleId) => (athenaChallengeBundles()[bundleId]?.quests ?? [])
+  .some(({ unlockType }) => unlockType === "ChallengesCompletedToUnlock" || unlockType === "BundleLevelup");
+const givesQuest = (tracker, entry, eventName = null, now = new Date(), bundleItem = null) => (entry.grantWithBundle
+  || dayUnlocked(entry, eventName, now) || progressUnlocked(entry, bundleItem))
+  && Boolean(getAthenaQuest(entry.quest)) && (!entry.requiresBattlePass || tracker.profile.stats.attributes.book_purchased === true);
+// The event a held schedule item's schedule runs with (its eventName), or null.
+const scheduleEventOf = (profile, scheduleItemId) => {
+  const item = scheduleItemId && profile.items[scheduleItemId];
+  return (item && athenaChallengeSchedules()?.[idOf(item.templateId)]?.eventName) ?? null;
+};
+
+// 11.00's (CL-9603448, Chapter 2 Season 1) Feats, the Career screen's timeline (UAthenaCareerScreen, ListView_FeatTimeline;
+// shown while UFortRuntimeOptions' bShowFeatsOnClient, +0x927, holds, which its constructor 0x7ff6fa325390 sets): every
+// player gets Season11_Feat_BundleSchedule (AthenaSeason11's SeasonGrantsToEveryone) and its Season11_Feat_Bundle, 42
+// FortFeatItemDefinition quests ("Your Time to Shine": Won a Solo match during Season 1). The bundle's gameplay tags say
+// how the MCP keeps them: ChallengeBundle.Token.Store.CompletionTimes and ChallengeBundle.Operation.DeleteQuestsOnCompletion.
+// A feat done is kept in the bundle's progress token, ChallengeBundleCompletionToken:ChallengeBundleProgressTracker
+// (UFortChallengeBundleProgressToken {bundle_template, completion_bits, completion_times}), at its place in the bundle's
+// CareerQuestBitShifts (athena.json careerQuests), and its quest item goes. The timeline (0x7ff6fc0a3210) lists, for each
+// bundle the profile holds, every quest whose completion_times entry (0x7ff6f9aaca00: the token whose BundleItemDef is
+// the bundle, the quest's index in CareerQuestBitShifts) is above 0, as that many minutes after 1 January 1970.
+// 🟡 Core's where the client doesn't say: the feats are given with the bundle whatever their QuestUnlockType (35 are
+// Manually, which nothing else grants, and the gameserver's quest manager only advances quests the profile holds), a
+// feat recorded in the token isn't given again, completion_bits is a bit per index in int32 words (bit i % 32 of word
+// i / 32), completion_times holds an entry for every index, and bundle_template is the bundle's template id.
+const careerTokenTemplate = "ChallengeBundleCompletionToken:challengebundleprogresstracker";
+const careerToken = (profile, bundleId) => heldOf(profile, "challengebundlecompletiontoken")
+  .find(([, item]) => String(item.attributes.bundle_template ?? "").toLowerCase() === `challengebundle:${bundleId}`);
+const careerIndex = (bundleId, questId) => (athenaChallengeBundles()?.[bundleId]?.careerQuests ?? []).indexOf(String(questId).toLowerCase());
+export function careerQuestDone(profile, bundleId, questId) {
+  const index = careerIndex(bundleId, questId);
+  const bits = careerToken(profile, bundleId)?.[1].attributes.completion_bits ?? [];
+  return index >= 0 && ((bits[index >> 5] ?? 0) & (1 << (index & 31))) !== 0;
+}
+const givesCareerQuest = (tracker, bundleId, entry) => careerIndex(bundleId, entry.quest) >= 0 && Boolean(getAthenaQuest(entry.quest))
+  && !careerQuestDone(tracker.profile, bundleId, entry.quest);
+
+// The token's index is the quest's place in CareerQuestBitShifts as the game loads the bundle, and with Core's server
+// assets pak (pakchunkCoreServerAssets-WindowsClient_P.pak, which the client and gameserver both mount and which wins over
+// the build's paks) 11.00 CL-9603448 loads its 43-entry Season11_Feat_Bundle, Feat_Season11_HideDumpster at 12. The
+// build's own pakchunk10_s2 copy has 42 entries without it, and Core's data read that one until this was found: a token
+// it wrote has 42 entries, each feat from Feat_Season11_DestroyHollyHedges on one place early (Feat_Season11_EatFlopper
+// at 24, which the timeline showed as 24's Feat_Season11_EatFlooper, "Slurpfish contain..."). Such a token's entries move
+// up past the quest that data lacked.
+// 11.01 (CL-9728272) has the 42 without it everywhere, its own paks and Core's server assets pak alike, and 11.10 (CL-9901083)
+// those 42 with ten more behind them, HideDumpster at 47 (its paks' bundle and the server assets pak's are the same). So an
+// account's token changes layout with the build it plays on: its entries move by their quests' names to the build's places,
+// and the time of a feat the build lacks is kept beside the profile (coreCareerFeats, Core's, never sent) for when it comes
+// back to one that has it. The layout a token is in is told by its length, which each of these builds has its own of.
+const careerLayoutBuilds = { season11_feat_bundle: ["9603448", "9728272", "9901083"] };
+const careerQuestsOn = (build, bundleId) => inBuild(build, () => athenaChallengeBundles()?.[bundleId]?.careerQuests ?? []);
+function settleCareerToken(tracker, bundleId) {
+  const { profile } = tracker;
+  const token = careerToken(profile, bundleId);
+  const careerQuests = athenaChallengeBundles()?.[bundleId]?.careerQuests ?? [];
+  if (!token || !careerQuests.length) return;
+  const [tokenId, { attributes }] = token;
+  const held = attributes.completion_times ?? [];
+  if (held.length === careerQuests.length) return;
+  const heldQuests = careerLayoutBuilds[bundleId].map((build) => careerQuestsOn(build, bundleId)).find(({ length }) => length === held.length);
+  if (!heldQuests) return;
+  const kept = { ...profile.coreCareerFeats };
+  const entries = new Map(heldQuests.map((quest, index) => [quest, { time: held[index], done: ((attributes.completion_bits?.[index >> 5] ?? 0) & (1 << (index & 31))) !== 0 }]));
+  for (const [quest, { time }] of entries) if (time > 0 && !careerQuests.includes(quest)) kept[quest] = time;
+  if (Object.keys(kept).length) profile.coreCareerFeats = kept;
+  const moved = careerQuests.map((quest) => entries.get(quest) ?? { time: kept[quest] ?? 0, done: (kept[quest] ?? 0) > 0 });
+  const bits = Array(Math.ceil(careerQuests.length / 32)).fill(0);
+  moved.forEach(({ done }, index) => {
+    if (done) bits[index >> 5] = (bits[index >> 5] | (1 << (index & 31))) | 0;
+  });
+  tracker.setItemAttribute(tokenId, "completion_bits", bits);
+  tracker.setItemAttribute(tokenId, "completion_times", moved.map(({ time }) => time));
+}
+export function settleCareerTokens(session) {
+  const tracker = session.profile("athena");
+  for (const bundleId of Object.keys(careerLayoutBuilds)) settleCareerToken(tracker, bundleId);
+}
+
+// The DefaultRuntimeOptions hotfix's line for the Career screen's feats ([/Script/FortniteGame.FortRuntimeOptions]), for a
+// build whose data has a bundle that keeps completion times: bShowFeatsOnClient, which picks the feat timeline over the
+// older career layout (0x7ff6fc022830: ListView_FeatTimeline filled and ShowFeats(true, ...) while it holds). 🟡 The
+// constructor sets it true; whether 11.00's shipped config turns it off isn't checked, so the hotfix says true.
+export const featRuntimeOptions = (changelist) => (inBuild(String(changelist), () => Object.values(athenaChallengeBundles() ?? {})
+  .some((bundle) => bundle.storeCompletionTimes)) ? ["bShowFeatsOnClient=true"] : []);
+
+// A quest of a bundle that keeps completion times, done (athena.js completeQuest): the token records it and, for a bundle
+// that deletes its quests on completion, the quest item goes and the bundle no longer lists it. The bundle's count is the
+// token's. False for any other quest.
+export function recordCareerQuest(session, questItemId, now = new Date()) {
+  const tracker = session.profile("athena");
+  const questItem = tracker.profile.items[questItemId];
+  const bundleItemId = questItem?.attributes.challenge_bundle_id;
+  const bundleItem = bundleItemId && tracker.profile.items[bundleItemId];
+  const bundleId = bundleItem && idOf(bundleItem.templateId);
+  const bundle = bundleId && athenaChallengeBundles()?.[bundleId];
+  const index = bundle?.storeCompletionTimes ? careerIndex(bundleId, idOf(questItem.templateId)) : -1;
+  if (index < 0) return false;
+  settleCareerToken(tracker, bundleId);
+  const count = bundle.careerQuests.length;
+  let token = careerToken(tracker.profile, bundleId);
+  if (!token) {
+    const tokenId = crypto.randomUUID();
+    tracker.addItem(tokenId, {
+      templateId: careerTokenTemplate,
+      attributes: { bundle_template: `ChallengeBundle:${bundleId}`, completion_bits: Array(Math.ceil(count / 32)).fill(0), completion_times: Array(count).fill(0) },
+      quantity: 1
+    });
+    token = [tokenId, tracker.profile.items[tokenId]];
+  }
+  const [tokenId, { attributes }] = token;
+  const bits = Array.from({ length: Math.ceil(count / 32) }, (_, word) => attributes.completion_bits?.[word] ?? 0);
+  bits[index >> 5] = (bits[index >> 5] | (1 << (index & 31))) | 0;
+  const times = Array.from({ length: count }, (_, at) => attributes.completion_times?.[at] ?? 0);
+  if (!(times[index] > 0)) times[index] = Math.floor(now.getTime() / 60_000);
+  tracker.setItemAttribute(tokenId, "completion_bits", bits);
+  tracker.setItemAttribute(tokenId, "completion_times", times);
+  const done = bundle.careerQuests.filter((_, at) => (bits[at >> 5] & (1 << (at & 31))) !== 0).length;
+  tracker.setItemAttribute(bundleItemId, "num_quests_completed", done);
+  tracker.setItemAttribute(bundleItemId, "num_progress_quests_completed", done);
+  if (bundle.deleteQuestsOnCompletion) {
+    const listed = (bundleItem.attributes.grantedquestinstanceids ?? []).filter((id) => id !== questItemId);
+    tracker.setItemAttribute(bundleItemId, "grantedquestinstanceids", listed);
+    tracker.setItemAttribute(bundleItemId, "num_granted_bundle_quests", listed.length);
+    tracker.removeItem(questItemId);
+  }
+  log("Battle Royale", `${session.accountId} completed the feat ${idOf(questItem.templateId)} (${done} of ${count} in ${bundleId})`);
+  return true;
+}
+
+// One quest item per quest definition (CoreV2 #433). The game keeps a player's quests by their definition: the quest
+// manager's GetQuestWithDefinition returns the one quest of a definition, and the progress the gameserver shows the client
+// (AFortPlayerController::UpdatedObjectiveStats, 6.20's setter 0x129BDD0) is keyed by the quest's definition and the
+// objective's BackendName. The client's InitQuests (6.20 0x12FB140, run by OnRep_UpdatedObjectiveStats 0x15BB820) gives
+// that count to every quest item of the definition (0x12FA8D0 reads it through 0x1254230) and announces each item whose
+// count moved, one popup after the other. Several bundles in the paks name the same quest, the later weeks' placeholders
+// of builds made before those weeks were written (6.20's Week 7 and Week 8 both Quest_BR_Eliminate_Weapon_Shotgun, 6.21's
+// Weeks 6 to 8, 4.0's Week 5, 7 and 9 Quest_BR_Use_Jetpack). Given an item each, a player holding both weeks saw "Eliminate
+// opponents with a Shotgun" go 1 to 2, leave the screen, and go 1 to 2 again: the other week's item. So a bundle naming a
+// quest the player already holds lists that item (grantedquestinstanceids) instead of a second one; the quest keeps the
+// bundle it came with (challenge_bundle_id), and every bundle listing it counts it once it is done (countBundleQuest).
+const heldQuest = (profile, questId) => heldOf(profile, "quest").find(([, item]) => idOf(item.templateId) === String(questId).toLowerCase());
+
+function grantBundle(session, scheduleItemId, bundleId, athena) {
+  const tracker = session.profile("athena");
+  const bundle = athenaChallengeBundles()[bundleId];
+  if (!bundle) return null;
+  const bundleItemId = crypto.randomUUID();
+  const questIds = [];
+  const eventName = scheduleEventOf(tracker.profile, scheduleItemId);
+  for (const entry of bundle.quests) {
+    const { quest } = entry;
+    if (bundle.storeCompletionTimes ? !givesCareerQuest(tracker, bundleId, entry) : !givesQuest(tracker, entry, eventName)) continue;
+    const held = heldQuest(tracker.profile, quest);
+    if (held) {
+      if (!questIds.includes(held[0])) questIds.push(held[0]);
+      continue;
+    }
+    const questItemId = athena.grantAthenaQuest(tracker, quest);
+    if (!questItemId) continue;
+    tracker.setItemAttribute(questItemId, "challenge_bundle_id", bundleItemId);
+    tracker.setItemAttribute(questItemId, "challenge_linked_quest_given", "");
+    tracker.setItemAttribute(questItemId, "challenge_linked_quest_parent", "");
+    questIds.push(questItemId);
+  }
+  tracker.addItem(bundleItemId, {
+    templateId: `ChallengeBundle:${bundleId}`,
+    attributes: {
+      has_unlock_by_completion: false, num_quests_completed: 0, level: 0, grantedquestinstanceids: questIds, item_seen: false,
+      max_allowed_bundle_level: 0, num_granted_bundle_quests: questIds.length, max_level_bonus: 0,
+      challenge_bundle_schedule_id: scheduleItemId, num_progress_quests_completed: 0, xp: 0, favorite: false
+    },
+    quantity: 1
+  });
+  log("Battle Royale", `${session.accountId} got the challenges ${bundleId} (${questIds.length} quests)`);
+  return bundleItemId;
+}
+
+// A bundle given on an earlier build whose data had fewer of its quests gets the ones the requesting build's data adds
+// (🟡 Core's: 3.1, CL-3915963, adds Quest_BR_Damage_Enemy_Buildings to S3_Week9_QuestBundle, which 3.0 gave with five
+// quests; a 3.1 player who had week 9 on 3.0 gets the sixth at their next login). Quests the bundle held stay.
+function topUpBundle(session, bundleItemId, bundleId, athena) {
+  const tracker = session.profile("athena");
+  const bundle = athenaChallengeBundles()[bundleId];
+  const bundleItem = tracker.profile.items[bundleItemId];
+  if (!bundle || !bundleItem) return;
+  const questIds = [...(bundleItem.attributes.grantedquestinstanceids ?? [])];
+  const heldQuests = new Set(questIds.map((id) => idOf(tracker.profile.items[id]?.templateId)).filter(Boolean));
+  const added = [];
+  const eventName = scheduleEventOf(tracker.profile, bundleItem.attributes.challenge_bundle_schedule_id);
+  for (const entry of bundle.quests) {
+    const { quest } = entry;
+    if (heldQuests.has(quest)) continue;
+    if (bundle.storeCompletionTimes ? !givesCareerQuest(tracker, bundleId, entry) : !givesQuest(tracker, entry, eventName, new Date(), bundleItem)) continue;
+    const held = heldQuest(tracker.profile, quest);
+    if (held) {
+      heldQuests.add(quest);
+      if (!questIds.includes(held[0]) && !added.includes(held[0])) added.push(held[0]);
+      continue;
+    }
+    const questItemId = athena.grantAthenaQuest(tracker, quest);
+    if (!questItemId) continue;
+    tracker.setItemAttribute(questItemId, "challenge_bundle_id", bundleItemId);
+    tracker.setItemAttribute(questItemId, "challenge_linked_quest_given", "");
+    tracker.setItemAttribute(questItemId, "challenge_linked_quest_parent", "");
+    added.push(questItemId);
+  }
+  if (!added.length) return;
+  tracker.setItemAttribute(bundleItemId, "grantedquestinstanceids", [...questIds, ...added]);
+  tracker.setItemAttribute(bundleItemId, "num_granted_bundle_quests", questIds.length + added.length);
+  log("Battle Royale", `${session.accountId} got ${added.length} more of ${bundleId}'s challenges`);
+}
+
+// A profile given a quest twice before (CoreV2 #433: a later week's bundle naming a quest an earlier week's gave) keeps
+// one item of it: the one furthest on (Claimed, then Completed, then the most progress, then the oldest), which the
+// bundles that listed the others list instead. The gameserver advanced every item of a quest together (UpdateQuests,
+// athena.js advanceAthenaObjectives), so the one kept has the progress the others had.
+const stateRank = { Claimed: 3, Completed: 2, Active: 1 };
+const progressOf = (item) => Object.entries(item.attributes ?? {})
+  .reduce((sum, [name, value]) => sum + (name.startsWith("completion_") && Number.isFinite(value) ? value : 0), 0);
+function furtherOn([, a], [, b]) {
+  return (stateRank[a.attributes?.quest_state] ?? 0) - (stateRank[b.attributes?.quest_state] ?? 0) || progressOf(a) - progressOf(b)
+    || String(b.attributes?.creation_time ?? "").localeCompare(String(a.attributes?.creation_time ?? ""));
+}
+
+export function mergeDuplicateQuests(session) {
+  const tracker = session.profile("athena");
+  const { profile } = tracker;
+  const byQuest = new Map();
+  for (const held of heldOf(profile, "quest")) {
+    const questId = idOf(held[1].templateId);
+    byQuest.set(questId, [...(byQuest.get(questId) ?? []), held]);
+  }
+  for (const [questId, held] of byQuest) {
+    if (held.length < 2) continue;
+    const [keep] = [...held].sort((a, b) => furtherOn(b, a))[0];
+    const merged = new Set(held.map(([itemId]) => itemId).filter((itemId) => itemId !== keep));
+    for (const [bundleItemId, bundleItem] of heldOf(profile, "challengebundle")) {
+      const questIds = bundleItem.attributes.grantedquestinstanceids ?? [];
+      if (!questIds.some((itemId) => merged.has(itemId))) continue;
+      tracker.setItemAttribute(bundleItemId, "grantedquestinstanceids", [...new Set(questIds.map((itemId) => (merged.has(itemId) ? keep : itemId)))]);
+    }
+    for (const itemId of merged) tracker.removeItem(itemId);
+    log("Battle Royale", `${session.accountId} held ${questId} ${held.length} times: one item of it is kept, ${keep}`);
+  }
+}
+
+// Gives the schedules' bundles that have unlocked (the weekly schedule's by the admin's settings, weekPlan; an event's that
+// unlock by days by its own, eventPlan), and keeps
+// their unlock_epoch on the calendar's seasonBegin. Quests held twice are merged first (mergeDuplicateQuests).
+export function settleChallengeSchedules(session, athena, now = new Date()) {
+  const schedules = athenaChallengeSchedules();
+  const tracker = session.profile("athena");
+  mergeDuplicateQuests(session);
+  settleCareerTokens(session);
+  linkStagedQuests(session, athena);
+  const plan = weekPlan(now);
+  const weekOpen = new Map(plan.weeks.flatMap((week) => week.bundles.map((bundle) => [bundle, week.unlocked])));
+  const eventOpen = (scheduleId, bundle) => eventPlan(scheduleId, now).parts.find((part) => part.bundle === bundle)?.unlocked === true;
+  for (const [scheduleItemId, item] of heldOf(tracker.profile, "challengebundleschedule")) {
+    const schedule = schedules[idOf(item.templateId)];
+    if (!schedule) continue;
+    if (item.attributes.unlock_epoch !== plan.begin) tracker.setItemAttribute(scheduleItemId, "unlock_epoch", plan.begin);
+    const granted = [...(item.attributes.granted_bundles ?? [])];
+    for (const entry of schedule.bundles) {
+      const open = isWeekly(schedule) ? weekOpen.get(entry.bundle) === true
+        : isEventByDays(schedule) ? eventOpen(idOf(item.templateId), entry.bundle) : !bySeasonDays(entry);
+      const held = heldBundle(tracker.profile, entry.bundle);
+      if (held) topUpBundle(session, held[0], entry.bundle, athena);
+      if (!open || held) continue;
+      const bundleItemId = grantBundle(session, scheduleItemId, entry.bundle, athena);
+      if (bundleItemId) granted.push(bundleItemId);
+    }
+    if (granted.length !== (item.attributes.granted_bundles ?? []).length) tracker.setItemAttribute(scheduleItemId, "granted_bundles", granted);
+  }
+}
+
+// A season reward ChallengeBundleSchedule:<id> (profiles/seasons.js): the schedule, once, and the bundles it unlocks now.
+export function grantChallengeSchedule(session, templateId, athena, now = new Date()) {
+  const scheduleId = idOf(templateId);
+  const tracker = session.profile("athena");
+  if (!athenaChallengeSchedules()[scheduleId] || heldSchedule(tracker.profile, scheduleId)) return;
+  tracker.addItem(crypto.randomUUID(), {
+    templateId: `ChallengeBundleSchedule:${scheduleId}`,
+    attributes: { unlock_epoch: now.toISOString(), max_level_bonus: 0, level: 1, item_seen: false, xp: 0, favorite: false, granted_bundles: [] },
+    quantity: 1
+  });
+  log("Battle Royale", `${session.accountId} got the challenge schedule ${scheduleId}`);
+  settleChallengeSchedules(session, athena, now);
+}
+
+// An outfit's own challenges (athena.json's challengeSchedules of category "Styles", tools/extractor): a schedule no
+// season's pass gives, whose one bundle comes with it (OnScheduleGranted) and earns the outfit something more.
+// - BundleSchedule_Styles_SkullTrooper, 6.02's (CL-4461277): "Skull Trooper Challenges", "Earn additional styles for
+//   Skull Trooper". The Fortnite Wiki: "available from October 10th 2018 for anyone who has purchased the Skull Trooper
+//   Outfit ... rewarded players with the Ghost Portal Back Bling", and Epic's post of that day: "Patch v6.02 is available
+//   now with a return from beyond the grave! The Skull Squad Gear is available now. Complete challenges to earn the
+//   Ghost Portal Back Bling." Its bundle, QuestBundle_Styles_SkullTrooper, has five challenges (complete 7 daily
+//   challenges, play 50 matches, 14 matches with an elimination, search 10 chests and deal 1,000 damage in a single
+//   match) and gives BID_105_GhostPortal when all five are done.
+// - BundleSchedule_Styles_Tomatohead (5.30's, in 6.02's data too): "Tomatohead Challenges", the wiki's "available since
+//   August 23rd 2018 for anyone who has purchased the Tomatohead Outfit", three challenges for the Crown style
+//   (VTID_032_Tomatohead_Crown). Only a build whose data has the schedule gives it: 5.30's to 6.00's overlays were made
+//   before the extractor kept these, so there it starts with 6.01, extracted again for #334 (🟡 until those builds are
+//   extracted again).
+// Nothing in the game's files ties a schedule to its outfit (Epic's servers gave it with the purchase, and to those who
+// already owned the outfit), so the outfits are named here. A player whose locker holds the outfit gets its schedule at
+// the quest login, once; the challenges tab then lists it. It is no season's (profiles/seasons.js retires only what a
+// pass gives), so it stays.
+// The styles for "original owners who bought Skull Trooper in 2017", the outfit's Purple Glow and the Ghost Portal's
+// purple, are originalOwnerStyles' below; the Green Glow and the blue and green portals are unlocked for everyone, as the
+// data has them.
+// 🟡 Not sent: GiftBox:GB_SkullTrooperStyleChallenge and GB_TomatoHeadStyleChallenge, the boxes that announced the
+// challenges (the first's header, ItemReceivedSkullTrooperStyleChallenge: "HE'S BACK!", "SKULL TROOPER CHALLENGES
+// AVAILABLE!", "Complete the Skull Trooper challenges to unlock the Ghost Portal Back Bling!"). Only the asset registry
+// names them: no schedule, bundle or reward does, and what Epic's servers listed in one isn't in the client. The reward's
+// own box is the one its bundle names, GB_ChallengeComplete (giveBundleRewards), and the schedules go once done
+// (settleCompletedSchedules).
+// 6.20 (CL-4497486) gives each its own CategoryID, "Styles_SkullTrooper" and "Styles_Tomatohead" (the schedules, bundles
+// and quests are 6.10's otherwise).
+// 7.40 (CL-5046157) adds three, each the same shape (one bundle given with the schedule, CleanUpOnBundleCompletion):
+// - BundleSchedule_Styles_SkullBrite, Skully's (CID_341_Athena_Commando_F_SkullBrite; Epic's post of 14 February 2019: "the
+//   Skully Outfit, with challenges for an unlockable style"): play 25 matches, outlast 1,000 opponents, earn 20,000 season
+//   XP; all three give the Heart style (VTID_095_SkullBrite_StyleB) and the Skully Satchel's (VTID_118).
+// - BundleSchedule_Styles_IceQueen, The Ice Queen's (CID_330, 7.20's outfit): outlast 1,000, 5,000 and 10,000 opponents,
+//   each a style of the outfit, its back bling's and (the pickaxe's tokens, VTID_122 to 124, are given by none) the
+//   completion banner.
+// - BundleSchedule_Styles_CupidDark, the Fallen Love Ranger's (CID_343_Athena_Commando_M_CupidDark, "Love hurts.", sold from
+//   15 February 2019 as the Fallen Love Ranger Pack: "the outfit, backbling, and V-Buck Challenges", "earn up to 2,000
+//   V-Bucks"): complete 1, 3, 5, 7, 10 and 14 daily challenges for 100 to 500 V-Bucks each, 2,000 in all. 7.30's data
+//   already has it (not the outfit).
+// 8.30 (CL-5793395) adds BundleSchedule_Styles_RedSuitGuy, "Inferno Challenges", "Additional challenges for Inferno."
+// (CID_370_Athena_Commando_M_EvilSuit, new in 8.30's data): complete 1, 3, 5 and 7 daily challenges for 100 to 400
+// V-Bucks, 10 for the Crimson Scythe pickaxe (Pickaxe_ID_177_EvilSuit) and 14 for the Burnmark wrap (Wrap_037_EvilSuit2).
+// Season 8's builds tag these ChallengeCategory.Style instead of a CategoryID (the extractor writes the tag), which the
+// seasons' progressive schedules share, so only the schedules named below are given as an outfit's. 8.00's and 8.20's
+// overlays predate the extractor reading the tag and have none of these schedules.
+// 8.40 (CL-6005771) adds Season8_Ruin_Schedule, the Ruin Challenges (ChallengeCategory.Style, in AthenaSeason8's
+// ChallengeSchedulesAlwaysShown): destroy trees, rocks and cars, damage structures, outlast, complete daily challenges
+// (each RequiresBattlePass), 3 for Ruin's Dying Light back bling (BID_242_FurnaceFace) and all 6 for the Dread pickaxe
+// (Pickaxe_ID_187_FurnaceFace). 8.40's Quest_BR_S8_Cumulative_Complete_WeeklyChallenges_01, which gives Ruin
+// (CID_378_Athena_Commando_M_FurnaceFace) for 55 weekly challenges, gives the schedule beside it (8.30's gave a mystery
+// token there), so it comes with Ruin from 8.40 on; given here as an outfit's, Ruin's owners from an earlier build get it
+// too, as the Fortnite Wiki has the challenges "for all Battle Pass owners who unlocked Ruin" (🟡 from 28 April 2019 there;
+// here from 8.40's first day). 8.40's BundleSchedule_Styles_SpaceBunny is Gemini's (CID_389), an outfit Epic never released
+// (the wiki: scrapped and recycled into Astro Assassin), so no one is given it.
+// 9.10 (CL-6639283, Update v9.10's Hang Time set) adds BundleSchedule_Styles_Vigilante_Male, Grind's (CID_424_Athena_Commando_M
+// _Vigilante: play a Creative game, change 100 tiles' color, collect basketballs; all 3 for his VTID_229 style), and
+// BundleSchedule_Styles_Painter, Clutch's (CID_423_Athena_Commando_F_Painter: collect 100 coins and shoes, play a game; all
+// 3 for VTID_232), both ChallengeCategory.Style: the notes' "a challenge pack unique to the set".
+// 9.20 (CL-6822798) adds BundleSchedule_Styles_NeonLines, Breakpoint's (CID_429_Athena_Commando_F_NeonLines: four
+// "complete daily challenges" quests for her styles), ChallengeCategory.Style.
+// 10.30 (CL-8569414) adds BundleSchedule_Styles_PeelyMech, "P-1000 Challenges", "Additional challenges for P-1000."
+// (CID_534_Athena_Commando_M_PeelyMech; Athena/Items/Quests/RMT: five "complete daily challenges" quests, 100 V-Bucks each),
+// ChallengeCategory.Style.
+// 10.40 (CL-9380822) adds BundleSchedule_Styles_FrostMysteryMale, Hot Zone's (CID_501_Athena_Commando_M_FrostMystery: play
+// Creative games, build and shotgun damage in Creative; all three for VTID_356), and _FrostMysteryFemale, Danger Zone's
+// (CID_542_Athena_Commando_F_CarbideFrostMystery: play Creative games, assault rifle damage and healing in Creative; all three
+// for VTID_355), the Zone Wars outfits' challenges, both ChallengeCategory.Style, CleanUpOnBundleCompletion.
+export const isStylesCategory = (category) => category === "Styles" || category === "ChallengeCategory.Style" || String(category ?? "").startsWith("Styles_");
+export const styleSchedules = {
+  bundleschedule_styles_tomatohead: "AthenaCharacter:cid_109_athena_commando_m_pizza",
+  bundleschedule_styles_skulltrooper: "AthenaCharacter:cid_030_athena_commando_m_halloween",
+  bundleschedule_styles_skullbrite: "AthenaCharacter:cid_341_athena_commando_f_skullbrite",
+  bundleschedule_styles_icequeen: "AthenaCharacter:cid_330_athena_commando_f_icequeen",
+  bundleschedule_styles_cupiddark: "AthenaCharacter:cid_343_athena_commando_m_cupiddark",
+  bundleschedule_styles_redsuitguy: "AthenaCharacter:cid_370_athena_commando_m_evilsuit",
+  season8_ruin_schedule: "AthenaCharacter:cid_378_athena_commando_m_furnaceface",
+  bundleschedule_styles_vigilante_male: "AthenaCharacter:cid_424_athena_commando_m_vigilante",
+  bundleschedule_styles_painter: "AthenaCharacter:cid_423_athena_commando_f_painter",
+  bundleschedule_styles_neonlines: "AthenaCharacter:cid_429_athena_commando_f_neonlines",
+  bundleschedule_styles_peelymech: "AthenaCharacter:cid_534_athena_commando_m_peelymech",
+  bundleschedule_styles_frostmysterymale: "AthenaCharacter:cid_501_athena_commando_m_frostmystery",
+  bundleschedule_styles_frostmysteryfemale: "AthenaCharacter:cid_542_athena_commando_f_carbidefrostmystery",
+  // 11.10's Wrath Challenges, the Cryptic Curse Bundle's (store/itemshop.js shopBundles). The schedule names EventFlag.LTM_Hyena too, but
+  // only the outfit's owners get it (ownedStyleSchedule, athena.js settleEventSchedules).
+  bundleschedule_styles_phantom: "AthenaCharacter:cid_599_athena_commando_m_phantom"
+};
+export const ownedStyleSchedule = (scheduleId) => Object.hasOwn(styleSchedules, String(scheduleId).toLowerCase());
+export function settleStyleSchedules(session, athena, now = new Date()) {
+  const schedules = athenaChallengeSchedules() ?? {};
+  const tracker = session.profile("athena");
+  for (const [scheduleId, outfit] of Object.entries(styleSchedules)) {
+    if (!isStylesCategory(schedules[scheduleId]?.category) || heldSchedule(tracker.profile, scheduleId)) continue;
+    // Done and cleaned up (settleCompletedSchedules): they don't start over.
+    if (scheduleCleanedUp(tracker.profile, scheduleId)) continue;
+    if (findItem(tracker.profile, outfit)) grantChallengeSchedule(session, `ChallengeBundleSchedule:${scheduleId}`, athena, now);
+  }
+}
+
+// The styles of an outfit's original owners (Core-Backend #335): the Skull Trooper's Purple Glow and the Ghost Portal's
+// purple, "for original owners who bought Skull Trooper in 2017".
+// What 6.02's (CL-4461277) files say:
+// - CosmeticVariantToken:VTID_052_Skull_Trooper_RedFlames, "Purple Glow Skull Trooper", is CID_030_Athena_Commando_M_
+//   Halloween's channel ClothingColor, option Mat1 ("PURPLE GLOW", its picture T-Variant-M-Grave-OG-Variant), and
+//   VTID_053_Ghost_Portal__RedFlames, "Purple Glow Ghost Portal", is BID_105_GhostPortal's channel Particle, option
+//   Particle1 ("PURPLE"). Both options are bStartUnlocked false and bHideIfNotOwned true, with no UnlockRequirements text:
+//   by the flag's name, a locker that doesn't own one doesn't list it. (Mat2, "GREEN GLOW", and Particle2, "GREEN", start
+//   unlocked.)
+// - Nothing read gives either token: none of the 429 Battle Royale quests' rewards (shown, hidden or their rewards table's
+//   rows), none of the completion rewards of the bundles the extractor keeps (Season 6's, the outfits', High Stakes' and
+//   Season 5's two that outlast it) and no tier of AthenaSeason6 names them. The paks' other 39 bundles are Season 3's to
+//   5's weeks, the Birthday's and SocialPlay's by their names, and weren't opened.
+// - The Skull Trooper Challenges are one schedule with one bundle of five quests, each given with the bundle, and one
+//   completion step (every quest, CompletionCount -1) with one reward, the back bling. There is no second bundle, quest
+//   or stage for the purple portal, and none that only some players get: of the 57 bundles, 18 schedules and the quests
+//   of Athena/Items/Quests/Styles in the paks, the only ones of the Skull Trooper are these.
+// So who got the tokens was Epic's service's, from when the outfit was bought, and the rule here is 🟡 Core's reading of
+// what players saw (the reporter's words on #335, and the Fortnite Wiki's "original owners"):
+// - the Purple Glow is the outfit's original owners': an account whose Skull Trooper was bought from the item shop of a
+//   Season 1 build (1.8 to 1.10: the shop's replay of 30 October to 13 December 2017, the outfit's first release), as
+//   profiles/origins.js notes purchases, or one an admin marked;
+// - the purple portal is theirs once they have done the Skull Trooper Challenges (the schedule: its bundle's five, which
+//   give the back bling); nobody else gets it, and no challenge is added or shown for it, as the files have none.
+// Everyone else's stay locked (hidden, as the options say): a Skull Trooper bought in a later season's shop, given by the
+// panel or held from before purchases were noted is a later owner's. The admin panel's full locker and styles window
+// give them as they give any style.
+// 🟡 No gift box announces them: the tokens ask for one (bCreateGiftbox) and name none, and what box Epic's service made
+// isn't in the client. The styles are owned on their items, which is what the locker reads.
+const skullTrooper = "AthenaCharacter:cid_030_athena_commando_m_halloween";
+export const originalOwnerStyles = [
+  { token: "CosmeticVariantToken:vtid_052_skull_trooper_redflames", outfit: skullTrooper, season: 1 },
+  { token: "CosmeticVariantToken:vtid_053_ghost_portal__redflames", outfit: skullTrooper, season: 1, schedule: "bundleschedule_styles_skulltrooper" }
+];
+// Whether an outfit has styles for its original owners (the admin panel's mark).
+export const hasOriginalOwnerStyles = (templateId) => originalOwnerStyles.some(({ outfit }) => outfit.toLowerCase() === String(templateId).toLowerCase());
+
+// Every challenge of a schedule done: cleaned up since (settleCompletedSchedules), or each of its bundles held with all
+// its quests done.
+function scheduleDone(profile, scheduleId) {
+  if (scheduleCleanedUp(profile, scheduleId)) return true;
+  const schedule = (athenaChallengeSchedules() ?? {})[scheduleId];
+  if (!schedule?.bundles.length) return false;
+  return schedule.bundles.every((entry) => {
+    const held = heldBundle(profile, entry.bundle);
+    return Boolean(held) && bundleDone({ profile }, held[1]);
+  });
+}
+
+// The tokens the rule gives this profile, whether or not the requesting build's data has them.
+export const originalOwnerTokens = (profile) => originalOwnerStyles
+  .filter(({ outfit, season, schedule }) => isOriginalOwner(profile, outfit, season) && (!schedule || scheduleDone(profile, schedule)))
+  .map(({ token }) => token);
+
+// Those the locker lacks, given: at the athena profile's setup (a login) and when a bundle's last challenge is done, so
+// the back bling comes with its purple.
+export function settleOriginalOwnerStyles(session) {
+  const { profile } = session.profile("athena");
+  for (const tokenId of missingVariantTokens(profile, originalOwnerTokens(profile))) {
+    log("Battle Royale", `${session.accountId}: ${tokenId}, an original owner's style`);
+    grantVariantToken(session, tokenId);
+  }
+}
+
+// CleanUpOnBundleCompletion (athena.json's schedules' cleanUpOnBundleCompletion, tools/extractor): a schedule that goes
+// once its bundle is completed. The client only writes the flag into the schedule's MCP template (6.02, CL-4461277,
+// 0xD8D730: static_cleanup_on_bundle_completion, beside static_bundle_list and static_event_name) and reads it nowhere
+// else, so the cleaning up was Epic's service's. In 6.02's files seven schedules have it, each with one bundle given
+// with the schedule: the outfits' own (BundleSchedule_Styles_SkullTrooper and _Tomatohead), Season 5's and 6's
+// ProgressiveA and B (Drift's and Ragnarok's, Calamity's and Dire's) and High Stakes' Schedule_LTM_Heist; the weekly
+// schedules, which the season's end takes, don't.
+// 🟡 What the service removed isn't in the client. Core takes the schedule out with its bundles and their quests once
+// every quest of every bundle of it is done (a bundle's rewards may come before that: Calamity's harvesting tool at five
+// of eight), at the quest login, so the lobby the player comes back to no longer lists challenges that are all done.
+// What the challenges gave stays (the locker's items and styles are no quest's). The schedule is noted
+// (profile.coreCleanedUpSchedules, Core's, never sent) so the ones given at the quest login, the outfits' and the
+// events', aren't given again; a Battle Pass tier gives its schedule once anyway (profiles/seasons.js). Only a build
+// whose data has the flag cleans up: overlays made before the extractor kept it (6.00's and earlier) leave theirs.
+// The flag is what lets a schedule outlast its season: Season 5's ProgressiveA and B aren't among what AthenaSeason5's
+// end takes (profiles/seasons.js keptPast, Core-Backend #334), so in Season 6 a pass owner still has Drift's and
+// Ragnarok's until their five stages are done, and then they go this way, on 6.01 and 6.02.
+export const scheduleCleanedUp = (profile, scheduleId) => (profile.coreCleanedUpSchedules ?? []).includes(String(scheduleId).toLowerCase());
+
+function bundleDone(tracker, bundleItem) {
+  const bundle = athenaChallengeBundles()[idOf(bundleItem.templateId)];
+  if (!bundle) return false;
+  const questIds = bundleItem.attributes.grantedquestinstanceids ?? [];
+  const held = questIds.map((id) => tracker.profile.items[id]).filter(Boolean);
+  // Every quest the bundle gives this player is held (none still to come from newer data, topUpBundle, or on a later day of
+  // its event: 7.10's DaysFromEventStart) and done.
+  const given = new Set(held.map((quest) => idOf(quest.templateId)));
+  return bundle.quests.filter((entry) => givesQuest(tracker, entry) || entry.unlockType === "DaysFromEventStart").every(({ quest }) => given.has(quest))
+    && held.length > 0 && held.every((quest) => ["Completed", "Claimed"].includes(quest.attributes.quest_state));
+}
+
+export function settleCompletedSchedules(session) {
+  const schedules = athenaChallengeSchedules() ?? {};
+  const tracker = session.profile("athena");
+  const { profile } = tracker;
+  for (const [scheduleItemId, item] of heldOf(profile, "challengebundleschedule")) {
+    const scheduleId = idOf(item.templateId);
+    const schedule = schedules[scheduleId];
+    if (!schedule?.cleanUpOnBundleCompletion) continue;
+    const bundles = schedule.bundles.map((entry) => heldBundle(profile, entry.bundle));
+    if (!bundles.length || !bundles.every((held) => held && bundleDone(tracker, held[1]))) continue;
+    let quests = 0;
+    for (const [bundleItemId, bundleItem] of bundles) {
+      for (const questItemId of bundleItem.attributes.grantedquestinstanceids ?? []) {
+        if (!profile.items[questItemId]) continue;
+        tracker.removeItem(questItemId);
+        quests += 1;
+      }
+      tracker.removeItem(bundleItemId);
+    }
+    tracker.removeItem(scheduleItemId);
+    profile.coreCleanedUpSchedules = [...new Set([...(profile.coreCleanedUpSchedules ?? []), scheduleId])];
+    log("Battle Royale", `${session.accountId} completed ${scheduleId}: the schedule, its ${bundles.length === 1 ? "bundle" : `${bundles.length} bundles`} and ${quests} challenges are cleaned up`);
+  }
+}
+
+// A staged challenge ("Stage 1 of 5", Quest_BR_Land_Chain_03a to _03e): each stage's rewards name the next stage's quest
+// (Quest:quest_br_land_chain_03b), which the claim of the stage gives (athena.js claimAthenaQuest). The bundle lists the
+// first stage only (QuestInfos) and counts the challenge once, when its last stage is done (countBundle).
+const nextStageOf = (questItem) => getAthenaQuest(idOf(questItem?.templateId) ?? "")?.rewards?.find(({ templateId }) => typeOf(templateId) === "quest");
+
+// The next stage of a challenge given with its bundle: the stage's quest item takes the bundle's challenge_bundle_id and
+// the bundle lists it (grantedquestinstanceids), as Epic's profile kept a linked quest (challenge_linked_quest_parent on
+// the stage, challenge_linked_quest_given on the one before). Without the bundle's id the challenges tab keeps showing the
+// stage done and never the next one. A stage held already (given before this link was made) is linked, not given twice.
+// Both links are item ids, not template ids (CoreV2 #709): the challenges tab finds a bundle's quests by
+// UFortChallengeBundleDefinition's GetQuests (6.21 0xE0CA30), which takes each QuestInfos entry's granted quest and follows
+// its challenge_linked_quest_given (UFortQuestItem +0x188) through the quest manager's lookup by item id (0x13084B0, the
+// one GrantedQuestInstanceIds go through), and shows the last stage it reaches. A template id there finds nothing, so the
+// tab stayed on stage 1, done. GetChallengeChainRewardInfo walks challenge_linked_quest_parent back the same way.
+export function grantLinkedQuest(tracker, parentItemId, questId, grantQuest) {
+  const parent = tracker.profile.items[parentItemId];
+  const held = heldQuest(tracker.profile, questId);
+  const itemId = held?.[0] ?? grantQuest(tracker, questId);
+  if (!itemId || !parent) return itemId;
+  linkStage(tracker, parentItemId, itemId);
+  return itemId;
+}
+
+function linkStage(tracker, parentItemId, itemId) {
+  const parent = tracker.profile.items[parentItemId];
+  const stage = tracker.profile.items[itemId];
+  const bundleItemId = parent?.attributes.challenge_bundle_id;
+  const bundleItem = bundleItemId && tracker.profile.items[bundleItemId];
+  if (!stage || !bundleItem) return;
+  if (!stage.attributes.challenge_bundle_id) tracker.setItemAttribute(itemId, "challenge_bundle_id", bundleItemId);
+  tracker.setItemAttribute(itemId, "challenge_linked_quest_given", stage.attributes.challenge_linked_quest_given ?? "");
+  tracker.setItemAttribute(itemId, "challenge_linked_quest_parent", parentItemId);
+  tracker.setItemAttribute(parentItemId, "challenge_linked_quest_given", itemId);
+  const listed = bundleItem.attributes.grantedquestinstanceids ?? [];
+  if (listed.includes(itemId)) return;
+  tracker.setItemAttribute(bundleItemId, "grantedquestinstanceids", [...listed, itemId]);
+  tracker.setItemAttribute(bundleItemId, "num_granted_bundle_quests", listed.length + 1);
+}
+
+// A player who collected a stage before the link was made holds the next stage outside its bundle, or (a claim that
+// stopped half way) not at all, or linked by template id (before #709): it is linked, or given and linked, at the quest
+// login (settleChallengeSchedules).
+function linkStagedQuests(session, athena) {
+  const tracker = session.profile("athena");
+  for (const [parentItemId, parent] of heldOf(tracker.profile, "quest")) {
+    if (!parent.attributes.challenge_bundle_id || parent.attributes.quest_state !== "Claimed") continue;
+    const next = nextStageOf(parent);
+    const bundleItem = next && tracker.profile.items[parent.attributes.challenge_bundle_id];
+    if (!bundleItem) continue;
+    const questId = idOf(next.templateId);
+    const held = heldQuest(tracker.profile, questId);
+    if (!held) {
+      grantLinkedQuest(tracker, parentItemId, questId, athena.grantAthenaQuest);
+      log("Battle Royale", `${session.accountId}: ${idOf(parent.templateId)} was collected without ${questId}, which is given now`);
+    } else if (!(bundleItem.attributes.grantedquestinstanceids ?? []).includes(held[0]) || !held[1].attributes.challenge_bundle_id
+      || parent.attributes.challenge_linked_quest_given !== held[0] || held[1].attributes.challenge_linked_quest_parent !== parentItemId) {
+      linkStage(tracker, parentItemId, held[0]);
+    }
+  }
+}
+
+// A bundle's quest done (athena.js completeQuest): the bundle counts it, and gives its CompletionRewards the time the
+// count reaches its CompletionThreshold. giveReward pays a reward (profiles/seasons.js). From 5.0 (CL-4214610) a bundle's
+// rewards come in steps (BundleCompletionRewards, athena.json completionSteps): each step pays the time the count
+// reaches its count, and a count of -1 when every quest of the bundle is done. A Season 5 week gives a weekly challenge
+// token (Token:AthenaBattlePass_WeeklyChallenge_Token) for each challenge, 5,000 season XP at four, and at all seven the
+// weekly bundle token (Token:AthenaBattlePass_WeeklyBundle_Token) the Road Trip challenges count
+// (Quest_BR_S5_Cumulative_CollectTokens_01 to _07, one to seven weeks done).
+// A quest two bundles list (CoreV2 #433, mergeDuplicateQuests) counts in each. athena (athena.js's season functions) gives
+// the quests the new count unlocks (a Mission's ChallengesCompletedToUnlock, progressUnlocked) at once.
+export function countBundleQuest(session, questItemId, giveReward, athena = null) {
+  const tracker = session.profile("athena");
+  const bundleItemId = tracker.profile.items[questItemId]?.attributes.challenge_bundle_id;
+  const listing = heldOf(tracker.profile, "challengebundle")
+    .filter(([itemId, item]) => itemId !== bundleItemId && (item.attributes.grantedquestinstanceids ?? []).includes(questItemId))
+    .map(([itemId]) => itemId);
+  return [bundleItemId, ...listing].filter(Boolean).flatMap((itemId) => {
+    const given = countBundle(session, itemId, giveReward);
+    const item = tracker.profile.items[itemId];
+    if (athena && item && unlocksByProgress(idOf(item.templateId))) topUpBundle(session, itemId, idOf(item.templateId), athena);
+    return given;
+  });
+}
+
+// 10.00's (CL-7704164) UFortMcpProfileAthena::ChallengeBundleLevelUp {bundleIdToLevel} (the 10.00 SDK's
+// FortMcpProfileAthena_ChallengeBundleLevelUp; the one MCP function 10.00 adds to 9.41's): a Mission's prestige. The
+// client offers it while UFortChallengeBundleItem::CanLevelUpBundle (CL-7658179 0x1D38C10, its exec) holds, the
+// item's Level (UFortAccountItem +0xB8, the attribute level) below its max_allowed_bundle_level (+0x100), which the
+// bundle's BundleCompletionRewards step marked bBundlePrestige raises (countBundle, a Mission's seventh challenge). The
+// level up gives the bundle's BundleLevelup quests (topUpBundle). 🟡 Epic's error for a bundle that can't level up isn't
+// recorded: Core answers errors.com.epicgames.fortnite.item_not_found for no bundle, invalid_parameter for one at its
+// max.
+export function levelUpChallengeBundle(session, bundleItemId, athena) {
+  const tracker = session.profile("athena");
+  const item = tracker.profile.items[bundleItemId];
+  if (!item || typeOf(item.templateId) !== "challengebundle") return { error: "item_not_found" };
+  const level = item.attributes.level ?? 0;
+  if (level >= (item.attributes.max_allowed_bundle_level ?? 0)) return { error: "invalid_parameter" };
+  tracker.setItemAttribute(bundleItemId, "level", level + 1);
+  log("Battle Royale", `${session.accountId} levelled ${idOf(item.templateId)} up to ${level + 1}`);
+  topUpBundle(session, bundleItemId, idOf(item.templateId), athena);
+  return { level: level + 1 };
+}
+
+// A bundle's challenge is done when its last stage is (CoreV2 #709): the challenges tab shows a staged challenge at the
+// stage its links reach (linkStage), "Stage 2 of 3" until the last one is done, and the bundle's count (GetAchievedCount,
+// 6.21 0xE077A0: num_progress_quests_completed of QuestInfos.Num()) is the bundle's "complete all" too. A stage whose next
+// stage isn't given yet (collected later) isn't the end of its challenge; one leading to a quest the data lacks is.
+function isChainDone(profile, itemId) {
+  const seen = new Set();
+  for (let id = itemId; id && !seen.has(id);) {
+    seen.add(id);
+    const item = profile.items[id];
+    if (!["Completed", "Claimed"].includes(item?.attributes.quest_state)) return false;
+    const next = nextStageOf(item);
+    if (!next || !getAthenaQuest(idOf(next.templateId))) return true;
+    const linked = item.attributes.challenge_linked_quest_given;
+    id = profile.items[linked] ? linked : heldQuest(profile, idOf(next.templateId))?.[0];
+  }
+  return false;
+}
+
+function countBundle(session, bundleItemId, giveReward) {
+  const tracker = session.profile("athena");
+  const bundleItem = bundleItemId && tracker.profile.items[bundleItemId];
+  if (!bundleItem) return [];
+  const bundle = athenaChallengeBundles()[idOf(bundleItem.templateId)];
+  const before = bundleItem.attributes.num_quests_completed ?? 0;
+  // A count made before #709 took a staged challenge at its first stage; it isn't taken back, so its rewards aren't paid
+  // again when the last stage is done.
+  const done = Math.max(before, (bundleItem.attributes.grantedquestinstanceids ?? [])
+    .filter((id) => !tracker.profile.items[id]?.attributes.challenge_linked_quest_parent && isChainDone(tracker.profile, id)).length);
+  if (done === before) return [];
+  tracker.setItemAttribute(bundleItemId, "num_quests_completed", done);
+  tracker.setItemAttribute(bundleItemId, "num_progress_quests_completed", done);
+  const bundleId = idOf(bundleItem.templateId);
+  if (bundle?.completionSteps) {
+    const total = bundle.quests.length;
+    const reached = bundle.completionSteps.filter(({ count }) => (count < 0 ? before < total && done >= total : before < count && done >= count));
+    if (reached.length) log("Battle Royale", `${session.accountId} completed ${done} of ${bundleId}'s challenges`);
+    // 10.00's bBundlePrestige step (extractor: prestige) lets the bundle level up once more (levelUpChallengeBundle).
+    const prestige = reached.filter((step) => step.prestige).length;
+    if (prestige) tracker.setItemAttribute(bundleItemId, "max_allowed_bundle_level", (bundleItem.attributes.max_allowed_bundle_level ?? 0) + prestige);
+    return giveBundleRewards(session, bundleId, reached.flatMap(({ rewards }) => rewards), giveReward);
+  }
+  if (!bundle || before >= bundle.completionThreshold || done < bundle.completionThreshold) return [];
+  log("Battle Royale", `${session.accountId} completed ${bundle.completionThreshold} of ${bundleId}'s challenges`);
+  return giveBundleRewards(session, bundleId, bundle.completionRewards, giveReward);
+}
+
+// A bundle's rewards given, the ones that name a gift box (FAthenaRewardItemReference's GiftBoxToUse, athena.json's
+// giftBox) shown in it. 6.02's (CL-4461277) files name GB_ChallengeComplete for the Ghost Portal of the Skull Trooper
+// Challenges and Tomatohead's Crown, for Calamity's and Dire's rewards and for each Season 6 week's season XP at four
+// challenges (the weeks' tokens, hidden rewards, name none); its header, ItemReceivedChallengeCompleteHeader, reads "You
+// have received a reward for completing the {Bundle Name} {Number}Challenge" from the bundle the box's param
+// HeaderTemplateId names (the bundle definition's ShortName and ShortNameNumber: "Skull Trooper", "Week" and "1"), so
+// the box carries its bundle's template id there. Season XP and Battle Stars are no item: the box lists the resource, as
+// the promise box does its Battle Stars. A reward that gave nothing new (a cosmetic already owned) isn't listed, and a
+// box with nothing to list isn't sent. Only a build whose data names the box sends one: overlays made before the
+// extractor kept it (6.00's and earlier) give their bundles' rewards without one, as before.
+function giveBundleRewards(session, bundleId, rewards, giveReward) {
+  const given = [];
+  const boxes = new Map();
+  for (const reward of rewards) {
+    const loot = giveReward(session, reward);
+    given.push(...loot);
+    if (!reward.giftBox) continue;
+    const shown = loot.length || typeOf(reward.templateId) !== "accountresource" ? loot
+      : [{ profileId: "athena", itemId: reward.templateId, templateId: reward.templateId, quantity: reward.quantity }];
+    boxes.set(reward.giftBox, [...(boxes.get(reward.giftBox) ?? []), ...shown]);
+  }
+  for (const [templateId, loot] of boxes) giveGiftBox(session, templateId, loot, { HeaderTemplateId: `ChallengeBundle:${bundleId}` });
+  // A reward an original owner's style waits for (the Ghost Portal's purple, Core-Backend #335) comes with that style.
+  settleOriginalOwnerStyles(session);
+  return given;
+}
+

@@ -1,0 +1,180 @@
+import { McpError } from "../../../errors.js";
+import { bundleTiers } from "../../../battlepass/season2.js";
+import { grantCosmetic, ownsCosmetic, seasonRewardFunctions } from "../../../profiles/athena.js";
+import { battlePassGiftBox, battlePassPurchaseGiftBox, giveGiftBox } from "../../../profiles/giftboxes.js";
+import { buyBattlePass, buyTiers, recordBattlePassSpend, tiersLeft } from "../../../profiles/seasons.js";
+import { lootEntry, spendMtx } from "../../../profiles/items.js";
+import { noteShopPurchase } from "../../../profiles/origins.js";
+import { grant, itemEvent } from "../../../profiles/progress.js";
+import { findOffer } from "../../../store/catalog.js";
+import { buyBattlePassGiftToken } from "../../../store/gifting.js";
+import { payCreator } from "../../../store/creatorpayouts.js";
+import { hasRefunds, recordPurchase } from "../../../store/refunds.js";
+import { dailyLimitOf, dailyPurchases, recordDailyPurchase } from "../../../store/dailylimit.js";
+import { eventPurchases, recordEventPurchase } from "../../../store/eventstore.js";
+import { currentPreroll, takePreroll } from "../../../store/preroll.js";
+import { grantPackContents } from "./OpenCardPack.js";
+import { blockbusterTickets, upgradeLlamaBlockbusterTickets } from "../../../events/blockbuster2018.js";
+import { stormTickets, upgradeLlamaTickets } from "../../../events/mutantstorms.js";
+import { firecrackerTickets, upgradeLlamaFirecrackers } from "../../../events/spring2018.js";
+
+const holdsItem = (tracker, templateId, amount) => Object.values(tracker.profile.items)
+  .filter((item) => item.templateId.toLowerCase() === templateId.toLowerCase()).reduce((sum, item) => sum + item.quantity, 0) >= amount;
+
+// A GameItem price: the account item it names, from its stacks.
+function spendItem(tracker, templateId, amount) {
+  const stacks = Object.entries(tracker.profile.items).filter(([, item]) => item.templateId.toLowerCase() === templateId.toLowerCase());
+  const held = stacks.reduce((sum, [, item]) => sum + item.quantity, 0);
+  if (held < amount) throw new McpError("errors.com.epicgames.modules.gamesubcatalog.purchase_not_allowed", `This costs ${amount} ${templateId} and you have ${held}`);
+  let left = amount;
+  for (const [itemId, item] of stacks) {
+    if (!left) break;
+    const used = Math.min(left, item.quantity);
+    left -= used;
+    if (item.quantity > used) tracker.setQuantity(itemId, item.quantity - used);
+    else tracker.removeItem(itemId);
+  }
+}
+
+// FCatalogPurchaseInfo {offerId, purchaseQuantity, currency, currencySubType, expectedPrice}; the client is told what
+// it got as CatalogPurchase {lootResult} (FCatalogPurchaseNotification).
+export function purchaseCatalogEntry({ req, session, notifications, sessionFor, context }) {
+  const { offerId, purchaseQuantity = 1, currency, currencySubType, expectedPrice } = req.body ?? {};
+  const offer = findOffer(offerId);
+  if (!offer) throw new McpError("errors.com.epicgames.modules.gamesubcatalog.catalog_out_of_date", `Offer ${offerId} isn't in the store`);
+  // The season tab's Battle Pass gift offer (store/gifting.js battlePassGiftOffers) is only gifted (GiftCatalogEntry).
+  if (offer.seasonGift) throw new McpError("errors.com.epicgames.modules.gamesubcatalog.purchase_not_allowed", `${offerId} can only be gifted`);
+  if (!Number.isInteger(purchaseQuantity) || purchaseQuantity < 1 || purchaseQuantity > 100) {
+    throw new McpError("errors.com.epicgames.common.invalid_parameter", `Can't buy ${purchaseQuantity} of that`);
+  }
+  const sameSubType = !currencySubType || String(currencySubType).toLowerCase() === offer.currencySubType.toLowerCase();
+  if ((currency !== undefined && currency !== offer.currencyType) || (offer.currencyType === "GameItem" && !sameSubType)) {
+    const priceName = offer.currencyType === "GameItem" ? offer.currencySubType : "V-Bucks";
+    throw new McpError("errors.com.epicgames.common.invalid_parameter", `${offerId} is sold for ${priceName}`);
+  }
+  const total = offer.price * purchaseQuantity;
+  if (Number.isInteger(expectedPrice) && expectedPrice !== total && expectedPrice !== offer.price) {
+    throw new McpError("errors.com.epicgames.modules.gamesubcatalog.price_mismatch", `The price is ${total}, not ${expectedPrice}`);
+  }
+
+  const tracker = session.profile("profile0");
+  // The season tab's Battle Pass gift token offer: the token and the season's gift box unlock (store/gifting.js).
+  if (offer.battlePassGiftToken) {
+    notifications.push({ type: "CatalogPurchase", primary: true,
+      lootResult: { items: buyBattlePassGiftToken(session, offer, purchaseQuantity).map(lootEntry) } });
+    return;
+  }
+  // A Battle Pass offer (battlepass/season2.js): the pass, the pass with 25 tiers, or tiers, one a purchase quantity
+  // (1.11's tier modal buys 1 to 10), or 2.2's tier sale, its ten tiers at once. Paid in profile0's V-Bucks; the pass's stats and the rewards of the tiers reached go
+  // to the athena profile (profiles/seasons.js), the cosmetics among them to the locker.
+  if (offer.battlePass) {
+    const athena = session.profile("athena").profile;
+    const owns = athena.stats.attributes.book_purchased === true;
+    if ((offer.battlePass !== "tier" || offer.tiers) && purchaseQuantity !== 1) {
+      throw new McpError("errors.com.epicgames.common.invalid_parameter", `Can't buy ${purchaseQuantity} of ${offer.title}`);
+    }
+    if (offer.battlePass !== "tier" && owns) {
+      throw new McpError("errors.com.epicgames.modules.gamesubcatalog.purchase_not_allowed", "You already own the Battle Pass");
+    }
+    const tiers = offer.battlePass === "tier" ? purchaseQuantity * (offer.tiers ?? 1) : offer.battlePass === "bundle" ? bundleTiers : 0;
+    if (tiers > tiersLeft(athena)) {
+      throw new McpError("errors.com.epicgames.modules.gamesubcatalog.purchase_not_allowed",
+        `Only ${tiersLeft(athena)} Battle Pass tiers are left to buy`);
+    }
+    // The pass or bundle at the season's free token's discount (battlepass/season2.js seasonFreeToken, #757) takes the token
+    // athena holds, as its requirement asks.
+    const athenaTracker = session.profile("athena");
+    for (const { requiredId, minQuantity } of offer.freeToken ? offer.requirements : []) {
+      if (!holdsItem(athenaTracker, requiredId, minQuantity)) {
+        throw new McpError("errors.com.epicgames.modules.gamesubcatalog.purchase_not_allowed", `${offer.title} at this price needs ${requiredId}`);
+      }
+    }
+    recordBattlePassSpend(session, spendMtx(tracker, total));
+    for (const { requiredId, minQuantity } of offer.freeToken ? offer.requirements : []) spendItem(athenaTracker, requiredId, minQuantity);
+    const items = [];
+    if (offer.battlePass !== "tier") items.push(...buyBattlePass(session, seasonRewardFunctions()));
+    if (tiers) items.push(...buyTiers(session, tiers, seasonRewardFunctions()));
+    // 3.0's purchase screen (Core-Backend #202): a GiftBox:GB_BattlePass of what the purchase gave (profiles/giftboxes.js);
+    // from 5.0 the pass's own purchase is a GiftBox:GB_BattlePassPurchased, whose animation plays first (#326).
+    giveGiftBox(session, offer.battlePass === "tier" ? battlePassGiftBox : battlePassPurchaseGiftBox(), items);
+    notifications.push({ type: "CatalogPurchase", primary: true, lootResult: { items: items.map(lootEntry) } });
+    return;
+  }
+  // An item shop offer (store/itemshop.js) is a Battle Royale cosmetic, owned or not: one the player has isn't sold
+  // again and costs nothing (the client shows it as owned and offers no purchase). It is paid in profile0's V-Bucks,
+  // the balance 1.8's store shows, and goes to the athena profile's locker.
+  if (offer.athena) {
+    if (purchaseQuantity !== 1) throw new McpError("errors.com.epicgames.common.invalid_parameter", `Can't buy ${purchaseQuantity} of ${offer.title}`);
+    if (ownsCosmetic(session, offer.templateId)) {
+      throw new McpError("errors.com.epicgames.modules.gamesubcatalog.purchase_not_allowed", `You already own ${offer.title}`);
+    }
+    // A Season Shop offer (store/seasonshop.js) unlocks at its season level, the athena profile's level, as the client
+    // locks it.
+    const level = session.profile("athena").profile.stats.attributes.level ?? 1;
+    if (offer.seasonLevel && level < offer.seasonLevel) {
+      throw new McpError("errors.com.epicgames.modules.gamesubcatalog.purchase_not_allowed",
+        `${offer.title} unlocks at season level ${offer.seasonLevel}, and you are level ${level}`);
+    }
+    const spent = spendMtx(tracker, total);
+    const before = new Set(Object.keys(session.profile("athena").profile.items));
+    const item = grantCosmetic(session, offer.templateId);
+    // An outfit sold with its back bling (store/itemshop.js bundledBackBlings) gives that too, unless it is owned.
+    const extras = (offer.itemGrants ?? []).slice(1).filter(({ templateId }) => !ownsCosmetic(session, templateId))
+      .map(({ templateId }) => grantCosmetic(session, templateId)).filter(Boolean);
+    const loot = [item, ...extras].filter(Boolean).map(lootEntry);
+    notifications.push({ type: "CatalogPurchase", primary: true, lootResult: { items: loot } });
+    // Every locker item the purchase added (an outfit's split-off back bling too).
+    const added = Object.entries(session.profile("athena").profile.items).filter(([itemId]) => !before.has(itemId))
+      .map(([itemId, held]) => lootEntry({ profileId: "athena", itemId, templateId: held.templateId, quantity: held.quantity ?? 1 }));
+    // The build whose shop sold them is noted (profiles/origins.js, Core-Backend #335): a Skull Trooper bought on a Season 1
+    // build is an original owner's.
+    noteShopPurchase(session.profile("athena").profile, added.map(({ itemType }) => itemType));
+    // Support-A-Creator (Core-Backend #349, store/creatorpayouts.js): the creator whose code the player supports is paid
+    // the panel's share of the V-Bucks spent, unless it is the player's own code. Not the Season Shop's (1.8.2).
+    const payout = offer.seasonLevel ? null : payCreator({ session, sessionFor, payouts: context?.creatorPayouts, offerId, spent: total });
+    // From 3.6 the item shop's cosmetics can be returned (store/refunds.js): the purchase is recorded with those items and
+    // the V-Bucks it took. The Season Shop's (1.8.2) aren't.
+    if (hasRefunds() && !offer.seasonLevel) recordPurchase(tracker, { offerId, lootResult: added.length ? added : loot, totalMtxPaid: total, spent, creatorPayout: payout });
+    return;
+  }
+  // An Event Store offer (store/eventstore.js) sells as many as its limit, counted in the account's tracker.
+  if (offer.eventLimit) {
+    const bought = eventPurchases(tracker.profile, offer);
+    if (bought + purchaseQuantity > offer.eventLimit) {
+      throw new McpError("errors.com.epicgames.modules.gamesubcatalog.purchase_not_allowed",
+        `${offerId} sells ${offer.eventLimit} and you have bought ${bought}`);
+    }
+  }
+  // A daily limit (5.10's Upgrade Llamas, store/dailylimit.js) sells that many a day, counted per account from 00:00 UTC.
+  const dailyLimit = dailyLimitOf(offer);
+  if (dailyLimit > 0) {
+    const today = dailyPurchases(tracker.profile, offer);
+    if (today + purchaseQuantity > dailyLimit) {
+      throw new McpError("errors.com.epicgames.modules.gamesubcatalog.purchase_not_allowed",
+        `${offerId} sells ${dailyLimit} a day and you have bought ${today} today`);
+    }
+  }
+  // An X-Ray llama (store/preroll.js) is bought one at a time, as the roll its tile shows.
+  if (offer.preroll && purchaseQuantity !== 1) throw new McpError("errors.com.epicgames.common.invalid_parameter", `X-Ray llamas are bought one at a time`);
+  if (offer.preroll && !currentPreroll(tracker, offerId)) {
+    throw new McpError("errors.com.epicgames.modules.gamesubcatalog.catalog_out_of_date", `${offerId} has no X-Ray roll; populate the prerolled offers first`);
+  }
+  if (offer.currencyType === "GameItem") spendItem(tracker, offer.currencySubType, total);
+  else spendMtx(tracker, total);
+  if (offer.eventLimit) recordEventPurchase(tracker, offer, purchaseQuantity);
+  if (dailyLimit > 0) recordDailyPurchase(tracker, offer, purchaseQuantity);
+  // An offer of several (1.10's ten Upgrade Llamas, store/catalog.js) grants its quantity for each one bought.
+  const count = purchaseQuantity * (offer.quantity ?? 1);
+  // An X-Ray llama gives the items its tile showed, not a card pack: for a "Preroll" offer the client shows lootResult as
+  // the llama's rewards and never sends OpenCardPack (FortStorefront's purchase handler, 8.20 0x32D8310, 7.40 0x31C8F50).
+  const items = offer.preroll ? grantPackContents(session, offer.templateId, takePreroll(tracker, offer)).map(lootEntry)
+    : grant(session, offer.templateId, count, { packSource: "Store" }).map(lootEntry);
+  if (offer.templateId.toLowerCase().startsWith("cardpack:")) itemEvent(session, ["PurchaseCardPack"], offer.templateId, count);
+  const tickets = upgradeLlamaTickets(offer, count);
+  if (tickets) items.push(...grant(session, stormTickets, tickets).map(lootEntry));
+  const firecrackers = upgradeLlamaFirecrackers(offer, count);
+  if (firecrackers) items.push(...grant(session, firecrackerTickets, firecrackers).map(lootEntry));
+  const blockbuster = upgradeLlamaBlockbusterTickets(offer, count);
+  if (blockbuster) items.push(...grant(session, blockbusterTickets, blockbuster).map(lootEntry));
+  notifications.push({ type: "CatalogPurchase", primary: true, lootResult: { items } });
+}

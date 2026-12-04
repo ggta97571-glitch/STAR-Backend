@@ -1,0 +1,1062 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Core</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230078f2'/%3E%3Cpath d='M21 11.5a6 6 0 1 0 0 9' fill='none' stroke='%23fff' stroke-width='3.2' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700;800&family=Inter:wght@400;500;600;700;800&display=swap">
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #121212;
+    --surface: #1e1e1e;
+    --surface-2: #282828;
+    --surface-3: #343434;
+    --field: #161616;
+    --line: rgba(255, 255, 255, 0.08);
+    --line-strong: rgba(255, 255, 255, 0.16);
+    --text: #ffffff;
+    --muted: rgba(255, 255, 255, 0.65);
+    --faint: rgba(255, 255, 255, 0.42);
+    --blue: #0078f2;
+    --blue-hover: #268ef5;
+    --blue-soft: rgba(0, 120, 242, 0.16);
+    --good: #3ccf6e;
+    --good-soft: rgba(60, 207, 110, 0.14);
+    --warn: #f5b13d;
+    --bad: #ef4444;
+    --bad-soft: rgba(239, 68, 68, 0.15);
+    --radius: 14px;
+    --radius-sm: 8px;
+    --sans: "Inter", "Segoe UI Variable Text", system-ui, -apple-system, sans-serif;
+    --display: "Barlow Condensed", "Bahnschrift SemiBold Condensed", sans-serif;
+    --mono: "Cascadia Mono", Consolas, monospace;
+    font-family: var(--sans);
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--bg); }
+  body {
+    margin: 0; min-height: 100vh; color: var(--text); background: var(--bg);
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    padding: 32px 16px; -webkit-font-smoothing: antialiased;
+  }
+  .container { width: 100%; max-width: 480px; margin: 0 auto; }
+  .container.wide { max-width: 760px; }
+  
+  .brand-header {
+    display: flex; align-items: center; justify-content: center; gap: 14px;
+    margin-bottom: 24px;
+  }
+  .brand-logo {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 44px; height: 44px; border-radius: 12px; background: var(--blue);
+    box-shadow: 0 6px 20px rgba(0, 120, 242, 0.35); flex: none;
+  }
+  h1 {
+    font-family: var(--display); font-size: 38px; font-weight: 800;
+    letter-spacing: 0.02em; margin: 0; text-transform: uppercase; line-height: 1;
+  }
+  
+  .card {
+    background: var(--surface); border: 1px solid var(--line);
+    border-radius: var(--radius); padding: 26px; box-shadow: 0 16px 36px rgba(0, 0, 0, 0.4);
+    backdrop-filter: blur(8px);
+  }
+  
+  .tabs {
+    display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px;
+    background: var(--field); padding: 4px; border-radius: var(--radius-sm);
+    margin-bottom: 22px; border: 1px solid var(--line);
+  }
+  @media (max-width: 440px) {
+    .tabs { grid-template-columns: 1fr 1fr; }
+  }
+  .tab-btn {
+    background: transparent; border: 0; padding: 9px 6px; color: var(--muted);
+    font-size: 13px; font-weight: 600; border-radius: 6px; cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .tab-btn:hover { color: #fff; }
+  .tab-btn.active {
+    background: var(--surface-2); color: #fff; box-shadow: 0 2px 8px rgba(0,0,0,0.25);
+  }
+  
+  .form-group { margin-bottom: 18px; }
+  label {
+    display: block; font-size: 12px; font-weight: 600; color: var(--muted);
+    margin-bottom: 6px; text-transform: uppercase; letter-spacing: 0.04em;
+  }
+  .input-wrap {
+    position: relative; display: flex; align-items: center;
+  }
+  input.field {
+    width: 100%; height: 42px; background: var(--field); border: 1px solid var(--line-strong);
+    border-radius: var(--radius-sm); color: #fff; padding: 0 14px; font-size: 14px;
+    transition: border-color 0.15s, box-shadow 0.15s; outline: none;
+  }
+  input.field:focus {
+    border-color: var(--blue); box-shadow: 0 0 0 3px var(--blue-soft);
+  }
+  input.field::placeholder { color: var(--faint); }
+  
+  .toggle-pw {
+    position: absolute; right: 10px; background: transparent; border: 0;
+    color: var(--muted); cursor: pointer; padding: 4px; display: grid; place-items: center;
+  }
+  .toggle-pw:hover { color: #fff; }
+  
+  .helper {
+    font-size: 12px; color: var(--muted); margin-top: 5px; min-height: 16px;
+    display: flex; align-items: center; gap: 5px; line-height: 1.4;
+  }
+  .helper.error { color: var(--bad); }
+  .helper.good { color: var(--good); }
+  
+  .btn-submit {
+    width: 100%; height: 44px; background: var(--blue); color: #fff; border: 0;
+    border-radius: var(--radius-sm); font-size: 15px; font-weight: 600; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+    transition: background 0.15s, transform 0.05s; margin-top: 10px;
+  }
+  .btn-submit:hover { background: var(--blue-hover); }
+  .btn-submit:active { transform: translateY(1px); }
+  .btn-submit:disabled { opacity: 0.5; cursor: not-allowed; }
+  
+  .alert {
+    padding: 12px 14px; border-radius: var(--radius-sm); font-size: 13px;
+    margin-bottom: 18px; display: none; line-height: 1.45;
+  }
+  .alert.show { display: block; }
+  .alert.error { background: var(--bad-soft); border: 1px solid rgba(239, 68, 68, 0.35); color: #ff9d9d; }
+  .alert.success { background: var(--good-soft); border: 1px solid rgba(60, 207, 110, 0.35); color: #76e99d; }
+  
+  .success-box {
+    text-align: center; padding: 12px 0; display: none;
+  }
+  .success-box.show { display: block; }
+  .success-icon {
+    width: 52px; height: 52px; border-radius: 50%; background: var(--good-soft);
+    color: var(--good); display: grid; place-items: center; margin: 0 auto 16px;
+  }
+  .success-box h2 {
+    font-family: var(--display); font-size: 26px; margin: 0 0 6px; text-transform: uppercase;
+  }
+  .success-box p { color: var(--muted); font-size: 14px; margin: 0 0 18px; }
+  .info-snippet {
+    background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--radius-sm);
+    padding: 12px 14px; font-family: var(--mono); font-size: 13px; text-align: left;
+    margin-bottom: 18px; color: #a9d5ff; word-break: break-all;
+  }
+
+  /* My account (#249) */
+  .acct-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 4px; }
+  .acct-head h2 { font-family: var(--display); font-size: 28px; margin: 0; text-transform: uppercase; word-break: break-word; }
+  .acct-sub { color: var(--muted); font-size: 12px; margin-bottom: 18px; }
+  .acct-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; margin-bottom: 18px; }
+  .stat { background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 12px 14px; }
+  .stat .k { font-size: 11px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .stat .v { font-family: var(--display); font-size: 30px; font-weight: 700; line-height: 1.15; }
+  .stat .n { font-size: 12px; color: var(--muted); }
+  .acct-section { margin-bottom: 20px; }
+  .acct-section h3 { font-family: var(--display); font-size: 20px; margin: 0 0 8px; text-transform: uppercase; letter-spacing: 0.03em; }
+  .acct-section h4 { font-size: 12px; margin: 12px 0 6px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .row { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; align-items: center; padding: 8px 0; border-top: 1px solid var(--line); font-size: 13px; }
+  .row .meta { color: var(--muted); font-size: 12px; text-align: right; }
+  .row.done .name { color: var(--good); }
+  .bar { grid-column: 1 / -1; height: 5px; background: var(--field); border-radius: 3px; overflow: hidden; }
+  .bar > i { display: block; height: 100%; background: var(--blue); }
+  .row.done .bar > i { background: var(--good); }
+  .empty { color: var(--faint); font-size: 13px; }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 11px; font-weight: 600; background: var(--blue-soft); color: #a9d5ff; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 8px; margin-bottom: 8px; }
+  .tile { --rar: #6b6f76; display: flex; flex-direction: column; border-radius: 8px; overflow: hidden; background: var(--surface-2); border: 1px solid var(--line); min-width: 0; }
+  .tile .art { aspect-ratio: 1; background: linear-gradient(160deg, var(--rar), color-mix(in srgb, var(--rar) 45%, #000)); display: block; overflow: hidden; }
+  .tile .art img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .tile .cap { padding: 4px 6px; font-size: 11px; line-height: 1.25; overflow: hidden; }
+  .tile .cap b { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tile .cap span { color: var(--muted); }
+  .tile.owned { opacity: 0.6; }
+  .tile.r-uncommon { --rar: #5aa626; } .tile.r-rare { --rar: #2f8de0; } .tile.r-epic { --rar: #a64be0; } .tile.r-legendary { --rar: #e08a2a; }
+  table.matches { width: 100%; border-collapse: collapse; font-size: 13px; }
+  table.matches th, table.matches td { text-align: right; padding: 6px 8px; border-top: 1px solid var(--line); }
+  table.matches th:first-child, table.matches td:first-child { text-align: left; }
+  table.matches th { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; border-top: 0; }
+</style>
+</head>
+<body>
+
+<div class="container">
+  <div class="brand-header">
+    <div class="brand-logo" aria-hidden="true">
+      <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.8" stroke-linecap="round"><path d="M17 7.5a6.5 6.5 0 1 0 0 9"/></svg>
+    </div>
+    <h1>Core</h1>
+  </div>
+
+  <div class="card">
+    <div class="tabs" id="portal-tabs">
+      <button type="button" class="tab-btn active" id="tab-btn-register" onclick="switchTab('register')">Create Account</button>
+      <button type="button" class="tab-btn" id="tab-btn-redeem" onclick="switchTab('redeem')">Redeem Code</button>
+      <button type="button" class="tab-btn" id="tab-btn-change" onclick="switchTab('change')">Password</button>
+      <button type="button" class="tab-btn" id="tab-btn-email" onclick="switchTab('email')">Email</button>
+      <button type="button" class="tab-btn" id="tab-btn-account" onclick="switchTab('account')">My Account</button>
+    </div>
+
+    <div id="alert-msg" class="alert"></div>
+
+    <!-- Registration Form -->
+    <form id="form-register" onsubmit="handleRegister(event)">
+      <div class="form-group">
+        <label for="reg-username">Player Name / Username</label>
+        <div class="input-wrap">
+          <input type="text" id="reg-username" class="field" placeholder="e.g. ShadowKnight" required minlength="3" maxlength="24" autocomplete="username">
+        </div>
+        <div id="username-helper" class="helper">3 to 24 characters (letters, numbers, hyphens, underscores)</div>
+      </div>
+
+      <div class="form-group">
+        <label for="reg-email">Email (optional)</label>
+        <div class="input-wrap">
+          <input type="email" id="reg-email" class="field" placeholder="name@example.com" maxlength="254" autocomplete="email">
+        </div>
+        <div class="helper">Lets you sign in with your email instead of your username. Only you and the host can see it.</div>
+      </div>
+
+      <div class="form-group">
+        <label for="reg-password">Password</label>
+        <div class="input-wrap">
+          <input type="password" id="reg-password" class="field" placeholder="At least 8 characters" required minlength="8" maxlength="128" autocomplete="new-password">
+          <button type="button" class="toggle-pw" onclick="togglePw('reg-password', this)" title="Show/Hide Password" aria-label="Toggle password visibility">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="form-group">
+        <label for="reg-confirm">Confirm Password</label>
+        <div class="input-wrap">
+          <input type="password" id="reg-confirm" class="field" placeholder="Re-enter password" required minlength="8" maxlength="128" autocomplete="new-password">
+          <button type="button" class="toggle-pw" onclick="togglePw('reg-confirm', this)" title="Show/Hide Password" aria-label="Toggle password visibility">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <button type="submit" id="btn-reg-submit" class="btn-submit">
+        <span>Create Account</span>
+      </button>
+    </form>
+
+    <!-- Registration Success View -->
+    <div id="reg-success" class="success-box">
+      <div class="success-icon">
+        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
+      </div>
+      <h2>Account Ready!</h2>
+      <p>Your account <strong id="success-username" style="color:#fff"></strong> is registered and ready to play.</p>
+      <div class="info-snippet" id="success-instructions">
+        Log in with your username and password in the game launcher.
+      </div>
+      <button type="button" class="btn-submit" onclick="resetRegisterForm()">Register Another Account</button>
+    </div>
+
+    <!-- Redeem Code Form -->
+    <form id="form-redeem" style="display:none" onsubmit="handleRedeem(event)">
+      <div class="helper" style="margin-bottom:14px; background:var(--surface-2); padding:10px 12px; border-radius:var(--radius-sm); border:1px solid var(--line);">
+        Sign in with your account credentials to redeem a promotional or friend code. Granted items, V-Bucks, or Founder's access sync instantly to your game profile!
+      </div>
+
+      <div class="form-group">
+        <label for="rdm-username">Username or Email</label>
+        <div class="input-wrap">
+          <input type="text" id="rdm-username" class="field" placeholder="Your username or linked email" required autocomplete="username">
+        </div>
+      </div>
+
+      <div class="form-group">
+        <label for="rdm-password">Password</label>
+        <div class="input-wrap">
+          <input type="password" id="rdm-password" class="field" placeholder="Your account password" required autocomplete="current-password">
+          <button type="button" class="toggle-pw" onclick="togglePw('rdm-password', this)" title="Show/Hide Password" aria-label="Toggle password visibility">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="form-group">
+        <label for="rdm-code">Redeem Code</label>
+        <div class="input-wrap">
+          <input type="text" id="rdm-code" class="field" placeholder="e.g. CORE-ABCD-1234" required autocomplete="off" style="font-family:var(--mono); text-transform:uppercase; letter-spacing:0.05em;">
+        </div>
+        <div class="helper">Enter your promotional code or Founder's friend invite code.</div>
+      </div>
+
+      <button type="submit" id="btn-rdm-submit" class="btn-submit">
+        <span>Redeem Code</span>
+      </button>
+    </form>
+
+    <!-- Redeem Success View -->
+    <div id="rdm-success" class="success-box">
+      <div class="success-icon">
+        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
+      </div>
+      <h2>Code Redeemed!</h2>
+      <p>Rewards successfully granted to <strong id="rdm-success-account" style="color:#fff"></strong>.</p>
+      <div class="info-snippet" id="rdm-success-details"></div>
+      <button type="button" class="btn-submit" onclick="resetRedeemForm()">Redeem Another Code</button>
+    </div>
+
+    <!-- Change Password Form -->
+    <form id="form-change" style="display:none" onsubmit="handleChangePassword(event)">
+      <div class="helper" style="margin-bottom:14px; background:var(--surface-2); padding:10px 12px; border-radius:var(--radius-sm); border:1px solid var(--line);">
+        To change your password, enter your username or email and current password. Accounts without a password must use a Password Reset Link from the host.
+      </div>
+
+      <div class="form-group">
+        <label for="chg-username">Username or Email</label>
+        <div class="input-wrap">
+          <input type="text" id="chg-username" class="field" placeholder="Your username or linked email" required autocomplete="username">
+        </div>
+      </div>
+
+      <div class="form-group">
+        <label for="chg-current">Current Password</label>
+        <div class="input-wrap">
+          <input type="password" id="chg-current" class="field" placeholder="Your current password" required autocomplete="current-password">
+          <button type="button" class="toggle-pw" onclick="togglePw('chg-current', this)" title="Show/Hide Password" aria-label="Toggle password visibility">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="form-group">
+        <label for="chg-new">New Password</label>
+        <div class="input-wrap">
+          <input type="password" id="chg-new" class="field" placeholder="At least 8 characters" required minlength="8" maxlength="128" autocomplete="new-password">
+          <button type="button" class="toggle-pw" onclick="togglePw('chg-new', this)" title="Show/Hide Password" aria-label="Toggle password visibility">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <button type="submit" id="btn-chg-submit" class="btn-submit">
+        <span>Update Password</span>
+      </button>
+    </form>
+
+    <!-- Email Form (#120): link, change or unlink the account's email -->
+    <form id="form-email" style="display:none" onsubmit="handleEmail(event)">
+      <div class="helper" style="margin-bottom:14px; background:var(--surface-2); padding:10px 12px; border-radius:var(--radius-sm); border:1px solid var(--line);">
+        Link an email to sign in with it instead of your username. Enter your username (or current email) and password first. Only accounts with a password can link one.
+      </div>
+
+      <div class="form-group">
+        <label for="eml-username">Username or Email</label>
+        <div class="input-wrap">
+          <input type="text" id="eml-username" class="field" placeholder="Your username or linked email" required autocomplete="username">
+        </div>
+      </div>
+
+      <div class="form-group">
+        <label for="eml-password">Password</label>
+        <div class="input-wrap">
+          <input type="password" id="eml-password" class="field" placeholder="Your password" required autocomplete="current-password">
+          <button type="button" class="toggle-pw" onclick="togglePw('eml-password', this)" title="Show/Hide Password" aria-label="Toggle password visibility">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="form-group">
+        <label for="eml-email">Email</label>
+        <div class="input-wrap">
+          <input type="email" id="eml-email" class="field" placeholder="name@example.com (leave empty to unlink)" maxlength="254" autocomplete="email">
+        </div>
+        <div id="email-current" class="helper"></div>
+      </div>
+
+      <button type="button" class="btn-submit" style="background:var(--surface-3)" onclick="handleShowEmail()">
+        <span>Show Linked Email</span>
+      </button>
+      <button type="submit" id="btn-eml-submit" class="btn-submit">
+        <span>Save Email</span>
+      </button>
+    </form>
+
+    <!-- My account (#249): the player's own account, read-only -->
+    <form id="form-account" style="display:none" onsubmit="handleAccount(event)">
+      <div class="helper" style="margin-bottom:14px; background:var(--surface-2); padding:10px 12px; border-radius:var(--radius-sm); border:1px solid var(--line);">
+        Sign in to see your own V-Bucks, levels, challenges, the item shop and what you own, as the build you last played shows them.
+      </div>
+
+      <div class="form-group">
+        <label for="acc-username">Username or Email</label>
+        <div class="input-wrap">
+          <input type="text" id="acc-username" class="field" placeholder="Your username or linked email" required autocomplete="username">
+        </div>
+      </div>
+
+      <div class="form-group">
+        <label for="acc-password">Password</label>
+        <div class="input-wrap">
+          <input type="password" id="acc-password" class="field" placeholder="Your password" required autocomplete="current-password">
+          <button type="button" class="toggle-pw" onclick="togglePw('acc-password', this)" title="Show/Hide Password" aria-label="Toggle password visibility">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <button type="submit" id="btn-acc-submit" class="btn-submit">
+        <span>Show My Account</span>
+      </button>
+    </form>
+    <div id="account-view" style="display:none"></div>
+
+    <!-- Reset Password Token Form -->
+    <form id="form-reset" style="display:none" onsubmit="handleResetPassword(event)">
+      <div class="form-group">
+        <label>Account</label>
+        <div class="input-wrap">
+          <input type="text" id="rst-displayname" class="field" readonly style="opacity:0.8; font-weight:600;">
+        </div>
+      </div>
+
+      <div class="form-group">
+        <label for="rst-new">New Password</label>
+        <div class="input-wrap">
+          <input type="password" id="rst-new" class="field" placeholder="At least 8 characters" required minlength="8" maxlength="128" autocomplete="new-password">
+          <button type="button" class="toggle-pw" onclick="togglePw('rst-new', this)" title="Show/Hide Password" aria-label="Toggle password visibility">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="form-group">
+        <label for="rst-confirm">Confirm New Password</label>
+        <div class="input-wrap">
+          <input type="password" id="rst-confirm" class="field" placeholder="Re-enter password" required minlength="8" maxlength="128" autocomplete="new-password">
+          <button type="button" class="toggle-pw" onclick="togglePw('rst-confirm', this)" title="Show/Hide Password" aria-label="Toggle password visibility">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <button type="submit" id="btn-rst-submit" class="btn-submit">
+        <span>Set Password</span>
+      </button>
+    </form>
+  </div>
+</div>
+
+<script>
+"use strict";
+
+let debounceTimer = null;
+const $ = (id) => document.getElementById(id);
+
+function showAlert(text, isError = true) {
+  const node = $("alert-msg");
+  node.textContent = text;
+  node.className = "alert show " + (isError ? "error" : "success");
+}
+
+function clearAlert() {
+  const node = $("alert-msg");
+  node.className = "alert";
+  node.textContent = "";
+}
+
+let isStandalone = false;
+
+function switchTab(tab) {
+  clearAlert();
+  for (const name of ["register", "redeem", "change", "email", "account"]) {
+    const btn = $("tab-btn-" + name);
+    if (btn) btn.classList.toggle("active", name === tab);
+    const form = $("form-" + name);
+    if (form) form.style.display = name === tab ? "block" : "none";
+  }
+  $("form-reset").style.display = tab === "reset" ? "block" : "none";
+  signOutAccount();
+  $("reg-success").classList.remove("show");
+  $("rdm-success").classList.remove("show");
+  if (isStandalone || tab === "reset") $("portal-tabs").style.display = "none";
+}
+
+function togglePw(inputId, btn) {
+  const input = $(inputId);
+  if (input.type === "password") {
+    input.type = "text";
+    btn.style.color = "var(--blue)";
+  } else {
+    input.type = "password";
+    btn.style.color = "var(--muted)";
+  }
+}
+
+// Live username availability check
+$("reg-username").addEventListener("input", (e) => {
+  clearTimeout(debounceTimer);
+  const name = e.target.value.trim();
+  const helper = $("username-helper");
+  if (!name || name.length < 3) {
+    helper.className = "helper";
+    helper.textContent = "3 to 24 characters (letters, numbers, hyphens, underscores)";
+    return;
+  }
+  debounceTimer = setTimeout(async () => {
+    try {
+      const res = await fetch(`/api/check-username?username=${encodeURIComponent(name)}`);
+      const data = await res.json();
+      if (!res.ok || data.error) {
+        helper.className = "helper error";
+        helper.textContent = data.error || "Invalid username";
+      } else if (data.available) {
+        helper.className = "helper good";
+        helper.textContent = "✓ Username is available";
+      } else {
+        helper.className = "helper error";
+        helper.textContent = "✗ Username is already taken";
+      }
+    } catch {
+      // Ignore network noise during typing
+    }
+  }, 350);
+});
+
+async function handleRegister(e) {
+  e.preventDefault();
+  clearAlert();
+
+  const username = $("reg-username").value.trim();
+  const email = $("reg-email").value.trim();
+  const password = $("reg-password").value.trim();
+  const confirm = $("reg-confirm").value.trim();
+
+  if (password !== confirm) {
+    showAlert("Passwords do not match.", true);
+    return;
+  }
+
+  const btn = $("btn-reg-submit");
+  btn.disabled = true;
+  btn.innerHTML = "<span>Registering…</span>";
+
+  try {
+    const res = await fetch("/api/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password, email })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.errorMessage || "Registration failed.");
+    }
+
+    $("form-register").style.display = "none";
+    $("success-username").textContent = data.displayName || username;
+    $("success-instructions").textContent = data.email
+      ? "Log in with your username or " + data.email + " and your password in the game launcher."
+      : "Log in with your username and password in the game launcher.";
+    $("reg-success").classList.add("show");
+  } catch (err) {
+    showAlert(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = "<span>Create Account</span>";
+  }
+}
+
+function resetRegisterForm() {
+  $("form-register").reset();
+  $("username-helper").className = "helper";
+  $("username-helper").textContent = "3 to 24 characters (letters, numbers, hyphens, underscores)";
+  $("reg-success").classList.remove("show");
+  $("form-register").style.display = "block";
+  clearAlert();
+}
+
+function resetRedeemForm() {
+  $("form-redeem").reset();
+  $("rdm-success").classList.remove("show");
+  $("form-redeem").style.display = "block";
+  clearAlert();
+}
+
+async function handleRedeem(e) {
+  e.preventDefault();
+  clearAlert();
+
+  const username = $("rdm-username").value.trim();
+  const password = $("rdm-password").value.trim();
+  const code = $("rdm-code").value.trim().toUpperCase();
+
+  if (!code) {
+    showAlert("Please enter a redemption code.", true);
+    return;
+  }
+
+  const btn = $("btn-rdm-submit");
+  btn.disabled = true;
+  btn.innerHTML = "<span>Redeeming…</span>";
+
+  try {
+    const res = await fetch("/api/redeem", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password, code })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.errorMessage || "Redemption failed.");
+    }
+
+    $("form-redeem").style.display = "none";
+    $("rdm-success-account").textContent = data.displayName || username;
+
+    // What the backend gave, as text: never markup (a reward's name comes from the code).
+    const granted = Array.isArray(data.granted) ? data.granted : [];
+    const details = $("rdm-success-details");
+    details.replaceChildren();
+    if (granted.length > 0) {
+      details.append("Granted:");
+      for (const line of granted) details.append(document.createElement("br"), `• ${line}`);
+    } else {
+      details.textContent = data.message || "Code successfully redeemed!";
+    }
+    $("rdm-success").classList.add("show");
+  } catch (err) {
+    showAlert(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = "<span>Redeem Code</span>";
+  }
+}
+
+async function handleChangePassword(e) {
+  e.preventDefault();
+  clearAlert();
+
+  const username = $("chg-username").value.trim();
+  const currentPassword = $("chg-current").value.trim();
+  const newPassword = $("chg-new").value.trim();
+
+  const btn = $("btn-chg-submit");
+  btn.disabled = true;
+  btn.innerHTML = "<span>Updating…</span>";
+
+  try {
+    const res = await fetch("/api/change-password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, currentPassword, newPassword })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.errorMessage || "Password change failed.");
+    }
+
+    showAlert(data.message || "Password updated successfully! Any active sessions have been logged out.", false);
+    $("form-change").reset();
+  } catch (err) {
+    showAlert(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = "<span>Update Password</span>";
+  }
+}
+
+// The signed-in player's own account (/api/account) or its email change (/api/account/email).
+async function accountRequest(path, extra) {
+  const res = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username: $("eml-username").value.trim(), password: $("eml-password").value.trim(), ...extra })
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.errorMessage || "Request failed.");
+  // An email just changed can't sign in again: the name always can.
+  $("eml-username").value = data.displayName;
+  $("email-current").textContent = data.email ? "Linked email: " + data.email : "No email is linked to " + data.displayName + ".";
+  return data;
+}
+
+async function handleShowEmail() {
+  clearAlert();
+  if (!$("eml-username").value.trim() || !$("eml-password").value.trim()) {
+    showAlert("Enter your username or email and your password first.", true);
+    return;
+  }
+  try {
+    const data = await accountRequest("/api/account");
+    $("eml-email").value = data.email || "";
+  } catch (err) {
+    showAlert(err.message, true);
+  }
+}
+
+async function handleEmail(e) {
+  e.preventDefault();
+  clearAlert();
+  const btn = $("btn-eml-submit");
+  btn.disabled = true;
+  btn.innerHTML = "<span>Saving…</span>";
+  try {
+    const data = await accountRequest("/api/account/email", { email: $("eml-email").value.trim() });
+    showAlert(data.email
+      ? data.email + " is linked to " + data.displayName + ". You can sign in with it now."
+      : "The email was unlinked from " + data.displayName + ".", false);
+    $("eml-password").value = "";
+  } catch (err) {
+    showAlert(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = "<span>Save Email</span>";
+  }
+}
+
+// My account (#249): the page is built from the answer with textContent only, so nothing a player or the host named
+// (display names, item titles) is ever read as markup.
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+const num = (value) => Number(value).toLocaleString("en-US");
+
+function statBox(label, value, note) {
+  const box = el("div", "stat");
+  box.append(el("div", "k", label), el("div", "v", value));
+  if (note) box.append(el("div", "n", note));
+  return box;
+}
+
+// Item pictures: the server hands a URL only while the admin has them on; it is checked again here and set as a DOM property.
+// An id without a picture (or a failed load) leaves the plain rarity-coloured tile.
+const imagePrefix = "https://fortnite-api.com/images/cosmetics/br/";
+const rarityClass = (rarity) => ({ ordinary: "common", handmade: "uncommon", sturdy: "rare", quality: "epic", fine: "legendary", elegant: "legendary", masterwork: "legendary", mythic: "legendary" }[String(rarity).toLowerCase()]
+  ?? String(rarity).toLowerCase().replace(/[^a-z]/g, ""));
+function itemTile(item, note, showImages) {
+  const tile = el("div", "tile r-" + rarityClass(item.rarity) + (item.owned ? " owned" : ""));
+  const art = el("span", "art");
+  if (showImages && typeof item.image === "string" && item.image.startsWith(imagePrefix)) {
+    const img = document.createElement("img");
+    img.loading = "lazy";
+    img.alt = item.name;
+    img.referrerPolicy = "no-referrer";
+    img.addEventListener("error", () => img.remove());
+    img.src = item.image;
+    art.append(img);
+  }
+  tile.append(art);
+  const cap = el("div", "cap");
+  cap.title = item.name;
+  cap.append(el("b", "", item.name));
+  if (note) cap.append(el("span", "", note));
+  tile.append(cap);
+  return tile;
+}
+
+function section(title) {
+  const node = el("div", "acct-section");
+  node.append(el("h3", "", title));
+  return node;
+}
+
+function progressRow(name, progress, target, meta, done) {
+  const row = el("div", "row" + (done ? " done" : ""));
+  row.append(el("span", "name", name), el("span", "meta", meta));
+  const bar = el("div", "bar");
+  const fill = el("i");
+  fill.style.width = (target > 0 ? Math.min(100, Math.round(progress / target * 100)) : done ? 100 : 0) + "%";
+  bar.append(fill);
+  row.append(bar);
+  return row;
+}
+
+function challengeRow(quest) {
+  const reward = quest.rewards ? [quest.rewards.xp ? num(quest.rewards.xp) + " XP" : "", quest.rewards.stars ? quest.rewards.stars + " stars" : ""].filter(Boolean).join(", ") : "";
+  const meta = (quest.done ? "Completed" : num(quest.progress) + " / " + num(quest.target)) + (reward ? " · " + reward : "");
+  return progressRow(quest.name, quest.progress, quest.target, meta, quest.done);
+}
+
+function listOrEmpty(parent, rows, emptyText) {
+  if (rows.length) parent.append(...rows);
+  else parent.append(el("div", "empty", emptyText));
+}
+
+function renderAccount(data) {
+  const view = $("account-view");
+  view.replaceChildren();
+
+  const head = el("div", "acct-head");
+  head.append(el("h2", "", data.displayName));
+  const build = data.build.version ? "Build " + data.build.version + (data.build.lastPlayed ? "" : " (not played yet)") : "";
+  head.append(el("span", "pill", build));
+  view.append(head, el("div", "acct-sub", "Read-only. This is your account as the game keeps it."));
+
+  const top = el("div", "acct-grid");
+  const mtx = data.vbucks;
+  const parts = [["purchased", mtx.purchased], ["bonus", mtx.bonus], ["giveaway", mtx.giveaway], ["complimentary", mtx.complimentary]]
+    .filter(([, amount]) => amount > 0).map(([label, amount]) => num(amount) + " " + label).join(", ");
+  top.append(statBox("V-Bucks", num(mtx.total), parts));
+  if (data.battleRoyale) {
+    const br = data.battleRoyale;
+    top.append(statBox("Battle Royale level", br.level + " / " + br.maxLevel,
+      br.xpToNextLevel === null ? "Season " + br.season + ", max level" : num(br.xp) + " / " + num(br.xpToNextLevel) + " XP · Season " + br.season));
+    if (br.battlePass) {
+      top.append(statBox("Battle Pass tier", br.battlePass.tier + (br.battlePass.maxTier ? " / " + br.battlePass.maxTier : ""),
+        (br.battlePass.purchased ? "Purchased" : "Free tiers") + " · " + num(br.battlePass.stars) + " stars into the tier"));
+    }
+  }
+  if (data.saveTheWorld) {
+    const stw = data.saveTheWorld;
+    top.append(statBox("Commander level", stw.level + " / " + stw.maxLevel,
+      stw.xpForLevel === null ? "Max level" : num(stw.xp) + " / " + num(stw.xpForLevel) + " XP"));
+  }
+  view.append(top);
+
+  if (data.challenges) {
+    const ch = data.challenges;
+    const sec = section("Battle Royale challenges");
+    sec.append(el("div", "acct-sub", num(ch.completed) + " completed"));
+    for (const bundle of ch.weekly) {
+      sec.append(el("h4", "", bundle.name + " · " + bundle.completed + (bundle.threshold ? " / " + bundle.threshold + " to the reward" : " done")));
+      listOrEmpty(sec, bundle.challenges.map(challengeRow), "No challenges.");
+    }
+    if (ch.daily.length || !ch.weekly.length) {
+      sec.append(el("h4", "", "Daily"));
+      listOrEmpty(sec, ch.daily.map(challengeRow), "No daily challenges right now.");
+    }
+    if (ch.other.length) {
+      sec.append(el("h4", "", "Other"));
+      sec.append(...ch.other.map(challengeRow));
+    }
+    view.append(sec);
+  }
+
+  if (data.saveTheWorld) {
+    const stw = data.saveTheWorld;
+    const sec = section("Save the World quests");
+    sec.append(el("div", "acct-sub", num(stw.questsClaimed) + " claimed · " + num(stw.items.heroes) + " heroes, " + num(stw.items.survivors) + " survivors, "
+      + num(stw.items.schematics) + " schematics, " + num(stw.items.defenders) + " defenders"));
+    listOrEmpty(sec, stw.quests.map(challengeRow), "No quests in progress.");
+    view.append(sec);
+  }
+
+  if (data.shop) {
+    const sec = section("Item shop");
+    sec.append(el("div", "acct-sub", "Changes " + new Date(data.shop.refreshes).toLocaleString()));
+    for (const [title, offers] of [["Featured", data.shop.featured], ["Daily", data.shop.daily]]) {
+      if (!offers.length) continue;
+      sec.append(el("h4", "", title));
+      const tiles = el("div", "tiles");
+      for (const offer of offers) tiles.append(itemTile({ name: offer.title, rarity: offer.rarity, image: offer.image, owned: offer.owned }, offer.owned ? "Owned" : num(offer.price) + " V-Bucks", data.images));
+      sec.append(tiles);
+    }
+    view.append(sec);
+  }
+
+  const locker = section("Locker");
+  const kinds = data.locker.cosmetics.flatMap((kind) => {
+    const row = el("div", "row");
+    row.append(el("span", "name", kind.label), el("span", "meta", num(kind.owned) + " / " + num(kind.total)));
+    if (!kind.items.length) return [row];
+    const tiles = el("div", "tiles");
+    for (const item of kind.items) tiles.append(itemTile(item, "", data.images));
+    return [row, tiles];
+  });
+  const banners = el("div", "row");
+  banners.append(el("span", "name", "Banners"), el("span", "meta", num(data.locker.banners)));
+  locker.append(...kinds, banners);
+  view.append(locker);
+
+  const matches = section("Matches");
+  if (data.matches) {
+    const table = el("table", "matches");
+    const headRow = el("tr");
+    for (const label of ["Playlist", "Matches", "Wins", "Kills", "Minutes", "Score"]) headRow.append(el("th", "", label));
+    table.append(headRow);
+    for (const row of [...data.matches.playlists, { name: "Total", ...data.matches.totals }]) {
+      const tr = el("tr");
+      for (const value of [row.name, row.matches, row.wins, row.kills, row.minutes, row.score]) tr.append(el("td", "", typeof value === "number" ? num(value) : value));
+      table.append(tr);
+    }
+    matches.append(table);
+  } else {
+    matches.append(el("div", "empty", "No matches recorded yet."));
+  }
+  view.append(matches);
+
+  const out = el("button", "btn-submit", "Sign Out");
+  out.type = "button";
+  out.style.background = "var(--surface-3)";
+  out.addEventListener("click", () => switchTab("account"));
+  view.append(out);
+}
+
+// Leaves the account view: it is cleared, the password with it, and the sign-in form is what the tab shows again.
+function signOutAccount() {
+  $("account-view").style.display = "none";
+  $("account-view").replaceChildren();
+  $("acc-password").value = "";
+  document.querySelector(".container").classList.remove("wide");
+}
+
+async function handleAccount(e) {
+  e.preventDefault();
+  clearAlert();
+  const btn = $("btn-acc-submit");
+  btn.disabled = true;
+  btn.innerHTML = "<span>Loading…</span>";
+  try {
+    const res = await fetch("/api/account/details", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: $("acc-username").value.trim(), password: $("acc-password").value.trim() })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.errorMessage || "Request failed.");
+    $("acc-password").value = "";
+    $("form-account").style.display = "none";
+    renderAccount(data);
+    $("account-view").style.display = "block";
+    document.querySelector(".container").classList.add("wide");
+  } catch (err) {
+    showAlert(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = "<span>Show My Account</span>";
+  }
+}
+
+let activeResetToken = null;
+
+async function handleResetPassword(e) {
+  e.preventDefault();
+  clearAlert();
+
+  const newPassword = $("rst-new").value.trim();
+  const confirm = $("rst-confirm").value.trim();
+
+  if (newPassword !== confirm) {
+    showAlert("Passwords do not match.", true);
+    return;
+  }
+
+  const btn = $("btn-rst-submit");
+  btn.disabled = true;
+  btn.innerHTML = "<span>Setting Password…</span>";
+
+  try {
+    const res = await fetch("/api/reset-password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: activeResetToken, newPassword })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.errorMessage || "Password reset failed.");
+    }
+
+    $("form-reset").style.display = "none";
+    $("success-username").textContent = $("rst-displayname").value;
+    $("success-instructions").textContent = "Your new password is set. You may now log in via the game launcher.";
+    $("reg-success").classList.add("show");
+    showAlert(data.message || "Password updated successfully!", false);
+  } catch (err) {
+    showAlert(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = "<span>Set Password</span>";
+  }
+}
+
+// Determine portal route and standalone mode
+const path = window.location.pathname.toLowerCase().replace(/\/+$/, "") || "/";
+const params = new URLSearchParams(window.location.search);
+const resetTokenParam = params.get("token");
+const codeParam = params.get("code");
+const tabParam = params.get("tab");
+
+let initialTab = "register";
+
+if (path.endsWith("/redeem")) {
+  isStandalone = true;
+  initialTab = "redeem";
+  document.querySelector(".brand-header h1").textContent = "Redeem Code";
+  document.title = "Core — Redeem Code";
+} else if (path.endsWith("/register")) {
+  isStandalone = true;
+  initialTab = "register";
+  document.querySelector(".brand-header h1").textContent = "Create Account";
+  document.title = "Core — Create Account";
+} else if (path.endsWith("/change-password") || path.endsWith("/password")) {
+  isStandalone = true;
+  initialTab = "change";
+  document.querySelector(".brand-header h1").textContent = "Change Password";
+  document.title = "Core — Change Password";
+} else if (path.endsWith("/email")) {
+  isStandalone = true;
+  initialTab = "email";
+  document.querySelector(".brand-header h1").textContent = "Account Email";
+  document.title = "Core — Account Email";
+} else if (path.endsWith("/my-account")) {
+  isStandalone = true;
+  initialTab = "account";
+  document.querySelector(".brand-header h1").textContent = "My Account";
+  document.title = "Core — My Account";
+} else if (path.endsWith("/reset-password") || resetTokenParam) {
+  isStandalone = true;
+  initialTab = "reset";
+  document.querySelector(".brand-header h1").textContent = "Reset Password";
+  document.title = "Core — Reset Password";
+} else if (tabParam) {
+  initialTab = tabParam;
+}
+
+if (codeParam) {
+  const codeField = $("rdm-code");
+  if (codeField) codeField.value = codeParam.trim();
+  initialTab = "redeem";
+}
+
+switchTab(initialTab);
+if (isStandalone) {
+  $("portal-tabs").style.display = "none";
+}
+
+if (resetTokenParam) {
+  activeResetToken = resetTokenParam.trim();
+  switchTab("reset");
+  fetch(`/api/reset-password/validate?token=${encodeURIComponent(activeResetToken)}`)
+    .then(r => r.json())
+    .then(data => {
+      if (!data.valid) {
+        $("btn-rst-submit").disabled = true;
+        showAlert(data.error || "This password reset link is invalid or has expired.", true);
+      } else {
+        $("rst-displayname").value = data.displayName || "Player Account";
+      }
+    })
+    .catch(() => {
+      showAlert("Unable to validate reset link. Please check your connection.", true);
+    });
+} else {
+  // Fetch public portal status
+  fetch("/api/portal/status").then(r => r.json()).then(data => {
+    if (data.allowRegistration === false) {
+      $("btn-reg-submit").disabled = true;
+      $("btn-reg-submit").textContent = "Registration Closed";
+      showAlert("Public registration is currently disabled by the server host.", true);
+    }
+  }).catch(() => {});
+}
+</script>
+</body>
+</html>

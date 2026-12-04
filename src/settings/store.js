@@ -1,0 +1,1335 @@
+import fs from "node:fs";
+import path from "node:path";
+import { readJson, writeJson } from "../json-file.js";
+import { defaultHostingIps, hostingIp, hostingIps } from "../network.js";
+import { defaultBattlePass, sanitizeBattlePass } from "../battlepass/season1.js";
+import { defaultContentUpdates, sanitizeContentUpdates } from "../events/contentupdates.js";
+import { defaultMeteorStrikePhase, sanitizeMeteorStrike } from "../events/meteorstrike.js";
+import { defaultIceKingSnow, sanitizeIceKingSnow } from "../events/icestorm.js";
+import { defaultSiphon, sanitizeSiphon } from "../events/siphon.js";
+import { defaultSpring2019, sanitizeSpring2019 } from "../events/spring2019.js";
+import { defaultHexsylvania2019, sanitizeHexsylvania2019 } from "../events/hexsylvania2019.js";
+import { defaultFortbytes, sanitizeFortbytes } from "../events/fortbytes.js";
+import { defaultBattleBus, sanitizeBattleBus } from "../events/battlebus.js";
+import { defaultRocketLaunch, sanitizeRocketLaunch } from "../events/rocketlaunch.js";
+import { defaultSeason4Flags, sanitizeSeason4Flags } from "../events/season4flags.js";
+import { defaultDatedFlags, sanitizeDatedFlags } from "../events/datedflags.js";
+import { defaultStormDestruction, sanitizeStormDestruction } from "../events/stormdestruction.js";
+import { defaultPayoutPercent, payoutPercentValue, sanitizeCreatorNames, sanitizeCreators, sanitizePublishAccounts, withLegacyNames } from "../store/creators.js";
+import { defaultGiftingFriendDays, giftingFriendDaysValue } from "../store/gifting.js";
+import { apolloIntroModeValue, defaultApolloIntro } from "../events/apollointro.js";
+import { regionPingServers } from "../matchmaking/qos.js";
+import { regionHostingIps, regionList, serverRegionCodes } from "../matchmaking/regions.js";
+import { customMatchServers } from "../matchmaking/custom-servers.js";
+import { serverModeRules } from "../matchmaking/server-modes.js";
+import { allowedBuildList } from "../builds/allowed.js";
+import { defaultBotModes, sanitizeBotFillLobby, sanitizeBotModeCounts, sanitizeBotModes } from "../matchmaking/botmodes.js";
+import { battleRoyaleSeasons } from "../builds/detect.js";
+import { creativeIslandLtms } from "../events/ltms.js";
+
+// The Battle Royale modes a region's server limits (serverLimits) count, each 0 (no limit) by default.
+const limitModes = ["solo", "duo", "squad", "fiftyFifty", "shootingTest", "highExplosives", "sneakySilencers", "sniperShootout",
+  "speedyStorm", "takeToTheSkies", "lotsaLoot", "blitz", "fiveByTwenty", "highJump", "useItOrLoseIt", "steadyStorm", "solidGold", "skySupply", "shotguns",
+  "blitzSolo", "blitzDuo"];
+const noLimits = () => Object.fromEntries(limitModes.map((mode) => [mode, 0]));
+
+// 3.5.1's (CL-4000805) own LTMs (events/ltms.js), whose switches the matchmaking modes keep beside the others'.
+const playlistAssetLtms = ["fiftyFiftyV2", "highExplosivesSolo", "highExplosivesSquads", "sniperShootoutSolo", "sniperShootoutDuos",
+  "sniperShootoutSquads", "skySupplyDuos", "skySupplySquads", "solidGoldSolo", "impactSolo", "impactDuos", "impactSquads",
+  // 4.1's (CL-4053532) Infinity Gauntlet, its new mode, on there whatever its switch.
+  "infinityGauntlet",
+  // Season 4's modes of 4.2 on (Core-Backend #258): 4.2's (CL-4072250) Solo Showdown, Close Encounters (Squads, Solo, Duos)
+  // and Solid Gold v2 Duos; the later ones for when Core has those builds.
+  "soloShowdown", "closeEncounters", "closeEncountersSolo", "closeEncountersDuos", "solidGoldDuos", "blitzV2", "sniperShootoutV3",
+  "teamsOf20V2", "playground",
+  // 4.4's (CL-4117433 to CL-4132537): 50v50 v3 (PongooDev/CoreV2#328) and Sniper Shootout v3's Solo and Duos (#327; its
+  // Squads is sniperShootoutV3 above).
+  "fiftyFiftyV3", "sniperShootoutV3Solo", "sniperShootoutV3Duos",
+  // 4.4.2's Final Fight: Teams of 20 (#325); 4.5's Final Fight: Teams of 12.
+  "finalFight", "finalFightTeams12",
+  // 5.0's (CL-4204761, CL-4214610) 50v50; 5.10's Playground and Fly Explosives (Squads, Solo, Duos); 5.21's Steady Storm,
+  // Soaring 50's and Sniper Shootout v4; 5.30's Score Royale (Solo, Duos, Squads), Solid Gold (Squads, Solo, Duos) and 50v50
+  // Solid Gold.
+  // 5.40's Getaway (Squads, Duos, Solo) and Close Encounters (Squads, Solo, Duos); 5.41's Soaring Solos (Solo, Duos, Squads).
+  "fiftyFiftySeason5", "playgroundV2", "flyExplosives", "flyExplosivesSolo", "flyExplosivesDuos",
+  "steadyStormSolo", "steadyStormDuos", "steadyStormSquads", "soaring50s", "sniperShootoutV4", "sniperShootoutV4Solo", "sniperShootoutV4Duos",
+  "scoreRoyaleSolo", "scoreRoyaleDuos", "scoreRoyaleSquads", "solidGoldSeason5", "solidGoldSeason5Solo", "solidGoldSeason5Duos", "fiftyFiftySolidGold",
+  "getaway", "getawayDuos", "getawaySolo", "closeEncountersSeason5", "closeEncountersSeason5Solo", "closeEncountersSeason5Duos",
+  "soaringSolos", "soaringDuos", "soaringSquads",
+  // 6.00's (CL-4395664, CL-4402180) 50v50, 6.01's too, and 6.01's (CL-4417689, CL-4424678) Disco Domination.
+  "fiftyFiftySeason6", "discoDomination",
+  // 6.02's (CL-4442095, CL-4461277) Disco Domination, its new mode, the 32 a side one, High Explosives and Steady Storm.
+  "discoDomination602", "discoDomination32", "highExplosivesSeason6Solo", "highExplosivesSeason6Squads",
+  "steadyStormSeason6Solo", "steadyStormSeason6Duos", "steadyStormSeason6Squads",
+  // 6.10's (CL-4464155, CL-4476098, CL-4480234) two more Disco Dominations, Blitz! v2 and the defaults with glider redeploy.
+  "discoDomination40", "discoDominationAlt", "blitzSeason6Solo", "blitzSeason6Duos", "blitzSeason6Squads",
+  "gliderRedeploySolo", "gliderRedeployDuos", "gliderRedeploySquads",
+  // 6.20's (CL-4497486) Fortnitemares (Solo, Duos, Squads) and two more Disco Dominations.
+  "fortnitemares2018Solo", "fortnitemares2018Duos", "fortnitemares2018Squads", "discoDomination40Alt", "discoDomination32Alt",
+  // 6.22's (CL-4543176) Team Terror.
+  "teamTerror",
+  // 6.30's (CL-4573096) Food Fight (24 and 12 a side), Wild West (Solo, Duos, Squads) and Disco Domination (32 v 32, Alt).
+  "foodFight", "foodFight12", "wildWestSolo", "wildWestDuos", "wildWestSquads", "discoDomination32Alt630",
+  // 6.31's (CL-4573279) Team Rumble.
+  "teamRumble",
+  // 7.00's (CL-4629139) 50v50, Close Encounters (Squads, Solo, Duos), High Explosives (Solo, Squads), Unvaulted (Squads,
+  // Solo, Duos), Siphon (Solo, Duos, Squads), Sniper Shootout (Duos, Solo, Squads) and Soaring Solos, Duos and Squads.
+  "fiftyFiftySeason7", "closeEncountersSeason7Squads", "closeEncountersSeason7Solo", "closeEncountersSeason7Duos",
+  "highExplosivesSeason7Solo", "highExplosivesSeason7Squads", "unvaultedSquads", "unvaultedSolo", "unvaultedDuos",
+  "siphonSolo", "siphonDuos", "siphonSquads", "sniperShootoutSeason7Duos", "sniperShootoutSeason7Solo", "sniperShootoutSeason7Squads",
+  "soaringSeason7Solo", "soaringSeason7Duos", "soaringSeason7Squads",
+  // 7.10's (CL-4667333) 14 Days of Fortnite modes.
+  "teamsOf33", "unvaultedSquads710", "siphonSolo710", "teamTerror710", "barebonesSquads", "slideSolo", "holidayDisco",
+  "sniperShootoutDuos710", "solidGoldSquads710", "scoreRoyaleDuos710", "foodFight16", "groundGameSquads", "sneakySilencersSolo710",
+  "closeEncounters50s", "wildWestSquads710", "steadyStormSolo710", "highExplosives50s", "highExplosivesSquads710", "oneShotSquads",
+  // 7.20's (CL-4727874): One Shot, the Ice Storm's modes and Content Update v7.20's Sniper Shootout.
+  "oneShotSquads720", "iceStormSolo", "iceStormDuos", "iceStormSquads", "sniperShootoutSolo720", "sniperShootoutDuos720", "sniperShootoutSquads720",
+  // 7.30's (CL-4834550): Party at Pleasant Park, NFL Rumble and Content Update v7.30's Wild West Duos.
+  "partyAtPleasantPark", "nflRumble", "wildWestDuos730",
+  // 7.40's (CL-5046157): Love Shot, Sword Fight, Catch! and Content Update v7.40's Driftin'.
+  "loveShotDuos", "loveShotSolo", "loveShotSquads", "swordFightSquads", "swordFightSolo", "swordFightDuos", "catchSolo", "catchDuos",
+  "catchSquads", "driftin", "driftin40", "driftin20s",
+  // Season 8's (8.00 to 8.51; Core-Backend's admin panel dropped the switches of ones not listed here): 50v50, Close Encounters,
+  // Team Rumble, Fly Explosives, One Shot, Solid Gold, Classic, Slide, the Getaway, Floor is Lava, Sniper Shootout, Going Green,
+  // 8.40's Air Royale (Duos) and Food Fight: Deep Fried, 8.50's Endgame (its 40, 48 and 64 player playlists) and 8.51's
+  // Unvaulting.
+  "fiftyFiftySeason8", "closeEncountersSeason8Squads", "teamRumbleSeason8", "flyExplosivesSeason8Squads", "oneShotSeason8Squads",
+  "solidGoldSeason8Squads", "classicSeason8Squads", "slideSeason8Duos", "getawaySeason8Squads", "getawaySeason8Duos",
+  "floorIsLavaSquads", "floorIsLavaDuos", "floorIsLavaSolo", "sniperShootoutSeason8Duos", "sniperShootoutSeason8Squads", "goingGreenSquads",
+  "airRoyaleDuos", "foodFightDeepFried", "endgame", "endgame48", "endgame64", "unvaulting",
+  // Season 8's Arena (8.20 to 8.51, Core-Backend #423, tournaments/arena.js): its Solo and Duos tiles in the mode select;
+  // Season X's Trios (10.00 on, #462); Chapter 2 Season 1's Squads (11.00, #479).
+  "arenaSolo", "arenaDuos", "arenaTrios", "arenaSquads",
+  // 9.00's (CL-6337466) 50v50 and Update v9.00's rotation: Trios, Solid Gold and One Shot; 9.01's Wick's Bounty; 9.10's
+  // rotations (Sniper Shootout, Unvaulted, Close Encounters) and Team Rumble; 9.20's Sword Fight; 9.21's Horde Rush; 9.30's
+  // 14 Days of Summer modes and Content Update v9.30 #3's rotation.
+  "fiftyFiftySeason9", "triosSeason9", "solidGoldSeason9Squads", "oneShotSeason9Squads", "wicksBountySquads", "wicksBountyDuos",
+  "wicksBountySolo", "sniperShootoutSeason9Duos", "unvaultedSeason9Squads", "closeEncountersSeason9Squads", "teamRumbleSeason9",
+  "swordFightSeason9Squads", "swordFightSeason9Solo", "swordFightSeason9Duos", "hordeRush",
+  "teamSplashdown", "tagSquads", "tagSolo", "useWithCareDuos", "teamRumbleSiphon", "buildersParadiseSquads", "loadoutSwapSquads",
+  "headshotsDuos", "heavyMetalSquads", "powerUpSolo", "strategicStructuresSquads", "teamRumbleLava", "leaveNoneBehindDuos", "rumbleSquads",
+  "stormChasers", "tankBattleSquads",
+  "highExplosivesSeason9Squads", "sneakySilencersSeason9Solo", "classicSeason9Squads", "catchSeason9Squads", "blitzSeason9Squads",
+  // 10.00's (CL-7704164) Team Rumble and Arsenal.
+  "teamRumbleSeasonX", "arsenalSeasonX",
+  // 10.10's (CL-7955722) Sword Fight.
+  "swordFightSeasonXSquads", "swordFightSeasonXDuos",
+  // 10.40's (CL-9380822) The Combine and The End (its live event's playlist, on there as 8.51's Unvaulting).
+  "theCombine", "theEnd",
+  // 11.00's (CL-9603448) Team Rumble.
+  "teamRumbleSeason11",
+  // 11.10's (CL-9901083) Storm King and Halloween Combine.
+  "stormKing", "theCombineHalloween",
+  // 10.40's and 11.10's Creative island LTMs (Core-Backend #466), off by default and offered only with an island code.
+  ...creativeIslandLtms.map(({ id }) => id)];
+// The ones on by default (events/ltms.js defaultOn, Core-Backend #314): Season 5's 50v50 and 5.10's to 5.30's Playground,
+// which those builds' shipped lobbies offer. A settings file from before them (matchmakingModesRevision under 1) kept them
+// off only because that was the default, so they are turned on once.
+// 5.40's Getaway (Squads, Duos), 5.41's Soaring Solos, 6.00's 50v50 and 6.02's Disco Domination are on by default from the
+// start: a settings file without its key takes the default. So are 6.20's Fortnitemares and 6.22's Team Terror (a server
+// owner's request: "enable the playlist by default"), 6.30's Food Fight and Wild West, the modes 6.30 shipped with, 6.31's Team Rumble,
+// and 7.00's 50v50 (its shipped lobby's) and Close Encounters (Update v7.01's mode, whose playlists 7.00's paks have).
+// 7.00's Creative has no switch: always on (events/ltms.js alwaysOn, Core-Backend #375). 7.10's 14 Days of Fortnite modes
+// are on by default too, and 7.20's One Shot, Ice Storm and Sniper Shootout, 7.30's Party at Pleasant Park, NFL Rumble
+// and Wild West Duos, and 7.40's Love Shot (Duos), Sword Fight (Squads), Catch! and Driftin'.
+const defaultOnPlaylistLtms = ["fiftyFiftySeason5", "playgroundV2", "getaway", "getawayDuos", "soaringSolos", "fiftyFiftySeason6", "discoDomination602",
+  "fortnitemares2018Solo", "fortnitemares2018Duos", "fortnitemares2018Squads", "teamTerror",
+  "foodFight", "wildWestSolo", "wildWestDuos", "wildWestSquads", "teamRumble",
+  "fiftyFiftySeason7", "closeEncountersSeason7Squads", "closeEncountersSeason7Solo", "closeEncountersSeason7Duos",
+  "teamsOf33", "unvaultedSquads710", "siphonSolo710", "teamTerror710", "barebonesSquads", "slideSolo", "holidayDisco",
+  "sniperShootoutDuos710", "solidGoldSquads710", "scoreRoyaleDuos710", "foodFight16", "groundGameSquads", "sneakySilencersSolo710",
+  "closeEncounters50s", "wildWestSquads710", "steadyStormSolo710", "highExplosives50s", "highExplosivesSquads710", "oneShotSquads",
+  // 7.20's (CL-4727874): One Shot, the Ice Storm's modes and Content Update v7.20's Sniper Shootout.
+  "oneShotSquads720", "iceStormSolo", "iceStormDuos", "iceStormSquads", "sniperShootoutSolo720", "sniperShootoutDuos720", "sniperShootoutSquads720",
+  // 7.30's (CL-4834550): Party at Pleasant Park, NFL Rumble and Content Update v7.30's Wild West Duos.
+  "partyAtPleasantPark", "nflRumble", "wildWestDuos730",
+  // 7.40's (CL-5046157): Love Shot (Duos), Sword Fight (Squads), Catch! and Content Update v7.40's Driftin'.
+  "loveShotDuos", "swordFightSquads", "catchSolo", "catchDuos", "catchSquads", "driftin",
+  // 8.00's 50v50, the mode its shipped lobby offers, and 8.51's Unvaulting, the event's playlist (as Party at Pleasant Park).
+  "fiftyFiftySeason8", "unvaulting",
+  // 10.40's The End, the live event's playlist, as 8.51's Unvaulting.
+  "theEnd",
+  // 9.00's 50v50, the mode its shipped lobby offers, 9.21's Horde Rush, the update's event playlist, and 9.30's 14 Days of
+  // Summer modes, as 7.10's 14 Days of Fortnite's.
+  "fiftyFiftySeason9", "hordeRush",
+  "teamSplashdown", "tagSquads", "tagSolo", "useWithCareDuos", "teamRumbleSiphon", "buildersParadiseSquads", "loadoutSwapSquads",
+  "headshotsDuos", "heavyMetalSquads", "powerUpSolo", "strategicStructuresSquads", "teamRumbleLava", "leaveNoneBehindDuos", "rumbleSquads",
+  "stormChasers", "tankBattleSquads",
+  // 10.00's Team Rumble, the large team mode its shipped lobby offers.
+  "teamRumbleSeasonX",
+  // 11.00's Team Rumble, as 10.00's beside Solo, Duos and Squads in its shipped lobby.
+  "teamRumbleSeason11",
+  // 11.10's Fortnitemares modes.
+  "stormKing", "theCombineHalloween",
+  // The Arena's tiles (Core-Backend #423, #462, #479): shown until an admin hides one.
+  "arenaSolo", "arenaDuos", "arenaTrios", "arenaSquads"];
+export const matchmakingModesRevision = 1;
+// The Hype each Arena division takes to leave, cumulative (Core-Backend #423, tournaments/arena.js): Divisions I to VI; the
+// Champion League (VII) has no next division. 🟡 Core's guesses from community records of Season 8 (#420).
+export const defaultArenaDivisionHype = [25, 75, 125, 175, 225, 300];
+export const maxArenaDivisionHype = 1_000_000;
+// Six whole numbers from 1, each above the one before; else the current ones (null for a caller that wants to know).
+// The Arena's scoring (Core-Backend #423, tournaments/arena.js), each Solo's and Duos' own placements: a match's Hype is the
+// Victory Royale's points for a win, plus each "top N" tier's points for placing N or better, plus the points of each team
+// elimination, less the bus fare of the division held (Division 1 to 7). 🟡 Core's numbers from community records (#420).
+export const defaultArenaScoring = {
+  victoryPoints: { Solo: 3, Duos: 3 },
+  placements: { Solo: [[5, 2], [15, 2], [25, 3]], Duos: [[3, 2], [7, 2], [12, 3]] },
+  eliminationPoints: 1,
+  busFares: [0, 0, 0, 2, 4, 6, 8]
+};
+export const maxArenaPoints = 1000;
+const arenaPointsOk = (value) => Number.isInteger(value) && value >= 0 && value <= maxArenaPoints;
+// The scoring as a whole, or the current one (null for a caller that wants to know) when any part is unsound: points whole
+// numbers 0 to 1000, three top-N tiers a mode with N from 2 to 100 rising, seven bus fares.
+export function arenaScoringValue(input, current = defaultArenaScoring) {
+  const fallback = () => (current === null ? null : JSON.parse(JSON.stringify(current)));
+  if (!input || typeof input !== "object" || Array.isArray(input)) return fallback();
+  const modes = Object.keys(defaultArenaScoring.victoryPoints);
+  const fares = input.busFares;
+  if (!arenaPointsOk(input.eliminationPoints) || !Array.isArray(fares) || fares.length !== defaultArenaScoring.busFares.length || !fares.every(arenaPointsOk)) return fallback();
+  const result = { victoryPoints: {}, placements: {}, eliminationPoints: input.eliminationPoints, busFares: [...fares] };
+  for (const mode of modes) {
+    const tiers = input.placements?.[mode];
+    if (!arenaPointsOk(input.victoryPoints?.[mode]) || !Array.isArray(tiers) || tiers.length !== defaultArenaScoring.placements[mode].length) return fallback();
+    for (const [index, tier] of tiers.entries()) {
+      if (!Array.isArray(tier) || tier.length !== 2 || !Number.isInteger(tier[0]) || tier[0] < 2 || tier[0] > 100 || !arenaPointsOk(tier[1])
+        || (index > 0 && tier[0] <= tiers[index - 1][0])) return fallback();
+    }
+    result.victoryPoints[mode] = input.victoryPoints[mode];
+    result.placements[mode] = tiers.map(([upTo, points]) => [upTo, points]);
+  }
+  return result;
+}
+export function arenaDivisionHypeValue(input, current = defaultArenaDivisionHype) {
+  const fallback = () => (current === null ? null : [...current]);
+  if (!Array.isArray(input) || input.length !== defaultArenaDivisionHype.length) return fallback();
+  const numbers = input.map((value) => (typeof value === "number" || (typeof value === "string" && value.trim() !== "") ? Number(value) : NaN));
+  const sound = numbers.every((value, index) => Number.isInteger(value) && value >= 1 && value <= maxArenaDivisionHype && (index === 0 || value > numbers[index - 1]));
+  return sound ? numbers : fallback();
+}
+// Close Encounters' original date (Core-Backend #258, events/ltms.js): the whole of 25 May 2018, or one hour of it (0 to 23,
+// on the season replay's clock), as Epic ran it.
+export function closeEncountersValue(input, current = { wholeDay: true, hour: 0 }) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return { ...current };
+  const hour = Number(input.hour);
+  return { wholeDay: typeof input.wholeDay === "boolean" ? input.wholeDay : current.wholeDay !== false,
+    hour: Number.isInteger(hour) && hour >= 0 && hour <= 23 ? hour : current.hour ?? 0 };
+}
+
+// Every Battle Royale season's start, unset. Each season Core knows has one (builds/detect.js): a season left out was never
+// kept, so a season anchored to its first served day (Season 4 on 4.0, until this) started again on every day it was
+// asked about, its shop stuck on its first day and its featured countdown at the whole season (72 days).
+const defaultSeasonStarts = () => Object.fromEntries(battleRoyaleSeasons.map(({ season }) => [String(season), null]));
+
+const defaults = {
+  requirePassword: false,
+  allowRegistration: true,
+  // Whether the portal and the admin panel show cosmetics' pictures, loaded from fortnite-api.com (portal/images.js; #249).
+  showItemImages: true,
+  allowAutoRegistration: true,
+  // The admin panel's "Require hardware ID" (Core-Backend #390, accounts/bans.js): on, a player's login is refused unless
+  // Core's launcher sent its machine id with it or the account has one from an earlier launcher login. Off by default, so
+  // older launchers and players without the launcher still log in.
+  requireHardwareId: false,
+  sidebarWidth: 240,
+  // Whether the seasonal events (events/events.js) run on the builds that shipped them (the admin panel's switch).
+  seasonalEvents: true,
+  // V-Bucks for Battle Royale matches (Core-Backend #100, #124, services/fortnite/battleroyale.js): off unless turned on,
+  // then battleRoyaleRewards' amounts for each of solo, duos, squads and 50v50 (rewardModes): perKill for each kill, perWin
+  // for a win (place 1) and placements, [{top, vbucks}], of which a place gets the best one it is within, not their
+  // sum. Nothing by default.
+  battleRoyaleVbucks: false,
+  battleRoyaleRewards: null,
+  // The Store tab's V-Bucks packs (Core-Backend #223, store/currency.js): a simulated real-money purchase that gives the
+  // pack's V-Bucks for free. On by default: the issue asked for them, and the admin panel can already give any amount.
+  vbuckPacks: true,
+  // Fortnite's own Vivox voice chat against Core's emulator (vivox/service.js): 5.10 and later are pointed at it by the
+  // DefaultGame.ini hotfix, and the lobby's voice token routes answer them. On by default; off, every build keeps what it
+  // had before (5.10 and later their shipped Vivox address, which doesn't answer).
+  vivoxVoice: true,
+  // Item shop gifting (store/gifting.js): on for the builds that shipped it (6.31 and later), and the days a receiver must
+  // have been the sender's friend, Epic's 2 by default.
+  gifting: true,
+  giftingFriendDays: defaultGiftingFriendDays,
+  // Battle Pass gifting (Core-Backend #386), off by default: Epic opened it with Season X. Original dates: each kind only
+  // on Epic's dates (store/gifting.js), off by default.
+  giftingBattlePass: false,
+  giftingOriginalDates: false,
+  // How those offers are paid (Core-Backend #248, services/fortnite/purchase.js): "free", the purchase page's Complete purchase
+  // button, or "code", a purchase code (store/purchasecodes.js) the page asks for and the admin panel hands out.
+  purchaseMode: "free",
+  // Storm Shield structure limits (Core-Backend #115, services/fortnite/structurelimit.js): how many player-built
+  // pieces and traps a Storm Shield holds before building is refused (its game state's MaxPlayerStructures, 3000 in
+  // the game). structureLimit is every Storm Shield's (null: the game's own), and structureLimits holds a Storm
+  // Shield's own (stonewood, plankerton, cannyValley, twinePeaks), which wins over it. CoreV2's gameserver asks for its
+  // Storm Shield's when the zone loads and again while it runs.
+  structureLimit: null,
+  structureLimits: {},
+  // Who may use cheats on a Core gameserver (CoreV2 #138, services/fortnite/cheats.js): "everyone" (every player, as
+  // since CoreV2 #65), "admins" (only the accounts in cheatAccounts, by account id or display name) or "off". The
+  // gameserver asks for each player before it runs their "cheat" command, and again every 30 seconds.
+  cheats: "everyone",
+  cheatAccounts: [],
+  // Support-A-Creator's creators (store/creators.js, Core-Backend #349): each {id, accountId, code, enabled, added}, the
+  // codes 6.02 and later players may enter in the item shop's Support a Creator. None by default, which leaves the
+  // feature off, as the game ships it. A creator is paid creatorPayoutPercent of what a supporter spends in the item shop
+  // (store/creatorpayouts.js), and with creatorTwitchPrimePacks on an enabled creator is given Twitch Prime Packs #1 and #2
+  // (profiles/athena.js). Settings of before #349 kept creatorNames, which become creators without an account.
+  creators: [],
+  creatorPayoutPercent: defaultPayoutPercent,
+  creatorTwitchPrimePacks: true,
+  // Creative island publishing (PongooDev/Core-Backend#482, services/links/links.js publisherOf): the account ids the
+  // admin panel lets publish in game without a Support-A-Creator code (an enabled creator with an account may anyway).
+  creativePublishAccounts: [],
+  // 6.10's Events tab (tournaments/showdown.js): hide it while no in-game tournament is listed. Off by default, which
+  // leaves the tab as the game ships it.
+  hideEmptyEventsTab: false,
+  // Battle Royale's matchmaking waits (Core-Backend #122, matchmaking/service.js and services/matchmaking/warmup.js):
+  // how long a match forming on a free gameserver takes in more parties before it is assigned (the ETA the queue counts
+  // down), how long the warmup island lasts before the bus leaves on a CoreV2 gameserver (null: the game's own), and
+  // whether a match takes more parties during its warmup (late joining, CoreV2's gameserver opening it). And whether a
+  // player whose region has no server at all plays in another region (Core-Backend #121) or waits for one of theirs
+  // (#123: off, matchmaking/service.js and the session search, matchmaking/sessions.js). The warmup is 120 s by default
+  // (CoreV2 #256): the gameserver brings player bots in one at a time, at most one every 0.5 s, up to 20 s before the
+  // bus, so a full lobby of 99 bots needs about 50 s of it once the first player is on the island, with room to spare.
+  // A settings file keeps the length it saved (null too: the game's).
+  matchmakingGatherSeconds: 10,
+  warmupSeconds: 120,
+  lateJoin: false,
+  regionFallback: true,
+  // Battle Royale player bots (CoreV2 #233): Core's backport of Epic's player bots, for builds without native ones (every
+  // build before 8.30). Off by default. fillPlayerTeams ("Fill players' teams with bots") puts bots in the empty places on
+  // the teams of players whose party fills, in duos and squads; unlike forcePlayerAIs it isn't tied to the backport.
+  // modes: the game modes they play in (Core-Backend #352, matchmaking/botmodes.js), every one by default; fillLobby: the
+  // modes whose lobbies bots fill to the match's size, none by default. noCustomMatchBots ("No bots in custom matchmaking
+  // matches", #352): a match with a custom matchmaking key plays without the panel's bots; on by default.
+  bots: { forcePlayerAIs: false, count: 0, level: 5, startingHealth: 100, startingShield: 0, eliminationsCountForQuests: true, botFightChance: 30, fillPlayerTeams: false,
+    modes: defaultBotModes(), modeCounts: {}, fillLobby: {}, noCustomMatchBots: true },
+  // 1.7.2 to 2.4.2's match start countdown (Core-Backend #160, matchmaking/service.js showsMatchStart): while a match
+  // forms, the matchmaking panel shows "Match starting in 0:25... / Players Connected: 4", as Epic's service had it.
+  matchStartCountdown: true,
+  // The seconds the countdown adds for a forming match's players to reach the island from Play (#167): 0 to 120.
+  matchStartBufferSeconds: 25,
+  // Season 3's Twitch Prime pack (Core-Backend #229, profiles/athena.js twitchPrimeCosmetics): the Sub Commander outfit and
+  // the Slipstream glider, given to a player whose athena profile loads on a 3.x build. Off by default.
+  twitchPrimePack: false,
+  // 11.00's Chapter 2 intro (events/apollointro.js): "once" per account (Epic's), "always" or "off".
+  chapterTwoIntro: defaultApolloIntro,
+  // Chapter 2's Supercharged XP (11.00+, profiles/athena.js superchargedXp): on, as Epic had it. multiplier, maxAccrue
+  // and medalXp null are the season's own (AthenaSeason11 RestedXpMultiplier 3.75, RestedXpMaxAccrue 55,540,
+  // DailyPunchCard PunchCardRestXp 2,777 a punch).
+  superchargedXp: { enabled: true, multiplier: null, maxAccrue: null, medalXp: null },
+  // 7.00's Creative early access (Core-Backend #410, profiles/creative.js inCreativeEarlyAccess): on, Epic's dates.
+  creativeEarlyAccess: true,
+  // The server regions (Core-Backend #142, matchmaking/regions.js servedRegions): a server whose region (its -McpRegion)
+  // is one of these takes the players of all of them, each match still in its own region. [] (or one region): every
+  // server takes only its own region's. A single region's code, as a string, is taken as that one region.
+  serverRegions: [],
+  // Trusted Hosting IPs (Core-Backend #125, network.js allowsHosting): other PCs whose gameservers may host for this
+  // backend, each an IP address. This PC (loopback) always may; nobody else unless listed.
+  allowedHostingIps: defaultHostingIps,
+  // Each region's hosting IPs (Core-Backend #227, matchmaking/regions.js regionAllowsAddress): { EU: ["203.0.113.0/24"] },
+  // the IPs and CIDR ranges a gameserver hosting for the region must come from. A region left out takes any IP.
+  regionHostingIps: {},
+  // Each region's QoS ping servers (Core-Backend #123, matchmaking/qos.js): { EU: ["203.0.113.5", "ping.example.org:22222"] },
+  // what the client pings for the region instead of Epic's (gone) ones, so its Auto region and its first pick are the
+  // region with the lowest ping. A region left out keeps the pak's.
+  regionPingServers: {},
+  // Custom matchmaking servers (#227, matchmaking/custom-servers.js): [{ address, keys, accounts }], gameservers kept for
+  // custom matchmaking keys' matches and never used for public ones. customMatchFallback: whether a custom match with
+  // servers of its own plays on a public server when none of its own is free (off: it waits for one).
+  customMatchServers: [],
+  customMatchFallback: false,
+  // Server game modes (#227, matchmaking/server-modes.js): [{ address, port, modes }], the game modes the gameservers at an
+  // IP or range (and game port, null for any) host. A server no rule names hosts any mode.
+  serverGameModes: [],
+  // Whether a custom matchmaking key's match (#186) counts for nothing beyond its stats: no challenge progress, no season
+  // XP and no Battle Royale V-Bucks (services/fortnite/battleroyale.js, services/mcp/commands/server.js), as Epic's
+  // custom matches gave none. On by default; off, a custom match counts as a public one does.
+  customMatchNoRewards: true,
+  // The builds that may use this backend (Core-Backend #164, builds/allowed.js): null for all of them, else their
+  // changelists and "other" for builds Core doesn't know. A refused build's version check answers HARD_UPDATE, and its
+  // logins and matchmaking tickets are refused; gameservers are exempt.
+  allowedBuilds: null,
+  defaultFoundersAccess: true,
+  // Admin from other devices (Core-Backend #134, admin/local.js createAdminGate): off, the admin panel answers only this PC.
+  // On, a device an admin credential allows may sign in. Only this PC can switch it.
+  remoteAdmin: false,
+  // Full customizable events configuration (Core-Backend #66, #129, events/events.js)
+  events: {
+    mode: "auto", // "auto" | "force_fortnitemares" | "force_mutantstorms" | "force_winter2017" | "custom" | "off"
+    customFlags: [],
+    hexsylvaniaGates: "standard", // "standard" | "open"
+    candyMultiplier: 1.0,
+    stormAlertQuota: 10,
+    stormTicketMultiplier: 1.0,
+    candyPerLlama: 500,
+    autoConvertCandy: true,
+    snowflakePerLlama: 1000,
+    autoConvertStormTickets: true,
+    rotationHour: 0,
+    weeklyDurationDays: 7,
+    customSeasonEnd: null,
+    // Each season's replay start, its day 1 ("YYYY-MM-DD", store/itemshop.js seasonStart): Season 2's is set the first
+    // day the backend serves it, and Season 3's and 4's; null is the default start.
+    seasonStarts: defaultSeasonStarts(),
+    calendarCacheMinutes: 60,
+    // Season 2's content updates (events/contentupdates.js): "season" by their dates on its replay, or "all"; and
+    // per-update "on" / "off" overrides.
+    contentUpdates: defaultContentUpdates,
+    // 3.6's Season 3 finale (events/meteorstrike.js): "none", "broadcast", "meteors" or "impact".
+    meteorStrike: defaultMeteorStrikePhase,
+    // 7.20's Ice Storm snow (events/icestorm.js): "event" (SP by the Ice King's storm), "none" or "full".
+    iceKingSnow: defaultIceKingSnow,
+    unvaultedItem: "vote",
+    // 7.40 to 8.20's siphon and material changes in Solo, Duos and Squads (events/siphon.js, PongooDev/CoreV2#557): "build"
+    // (as Epic ran each build), "on" or "off".
+    siphon: defaultSiphon,
+    // 8.00's and 8.20's Save the World Spring 2019, Love Storm and Yarrr! (events/spring2019.js, Core-Backend #408): "dates"
+    // (each chapter from its update's day on Season 8's replay), "on" or "off".
+    spring2019: defaultSpring2019,
+    // 11.10's Save the World Fortnitemares (events/hexsylvania2019.js): "dates" (Epic's days on Season 11's replay), "on" or "off".
+    hexsylvania2019: defaultHexsylvania2019,
+    // 9.00's to 9.41's Fortbytes (events/fortbytes.js, Core-Backend #456): "dates" (each on its day of Season 9's replay) or
+    // "all" (every one at the next quest login).
+    fortbytes: defaultFortbytes,
+    // 10.40's black hole after The End (events/theend.js theEndBlackHoleWindow, PongooDev/CoreV2#810): "on" or "off".
+    theEndBlackHole: "on",
+    // The Battle Bus per build (events/battlebus.js, Core-Backend #458): {card group: a bus}; a group not listed follows
+    // Epic's dates.
+    battleBus: defaultBattleBus,
+    // 4.5's rocket launch, Blast Off (events/rocketlaunch.js): its mode ("off", "dates": Epic's on the replay, "custom": its
+    // launch time), the time and the countdown.
+    rocketLaunch: defaultRocketLaunch,
+    // Season 4's event flags (events/season4flags.js, Core-Backend #296): the admin's "on" / "off" per flag over a build's
+    // own, and the rifts of July 2018: "off", "launch" (after the rocket launch) or "dates" (Epic's, on the replay).
+    season4Flags: defaultSeason4Flags,
+    // Season 5's dated event-flag events (events/datedflags.js, Core-Backend #311): 5.21's Tomato Town rift, 5.30's
+    // Cube and 5.40's High Stakes, each "dates" (Epic's, on the replay), "custom" (the admin's own times per step) or "off";
+    // and 5.10's Birthday Challenges (Core-Backend #316), those or "build" (as the build serves them, the default).
+    datedFlags: defaultDatedFlags,
+    // 5.40's Storm Destruction (events/stormdestruction.js, PongooDev/CoreV2#395): "dates" (Epic's, on the replay), "always"
+    // or "off", and the share of matches (0 to 100) the gameserver gives it while it is on.
+    stormDestruction: defaultStormDestruction
+  },
+  battlepass: defaultBattlePass,
+  matchmakingModes: {
+    solo: true,
+    duo: true,
+    squad: true,
+    fiftyFifty: true,
+    // The event queues' limited-time modes (events/ltms.js; Shooting Test #1, events/shootingtest.js): off until an admin
+    // turns them on.
+    shootingTest: false,
+    highExplosives: false,
+    sneakySilencers: false,
+    sniperShootout: false,
+    // The event queues Epic never ran in Seasons 1 and 2 (Core-Backend #191), off too.
+    speedyStorm: false,
+    takeToTheSkies: false,
+    lotsaLoot: false,
+    blitz: false,
+    // 3.0's new playlists (Season 3), off too.
+    fiveByTwenty: false,
+    highJump: false,
+    useItOrLoseIt: false,
+    steadyStorm: false,
+    solidGold: false,
+    skySupply: false,
+    shotguns: false,
+    // 3.1's Blitz children (Blitz Solo and Duo), off too.
+    blitzSolo: false,
+    blitzDuo: false,
+    // 3.5.1's own playlists (FortPlaylistAthena assets), off too but 50v50 v2, 3.5.1's and 3.5.2's new mode, on there whatever
+    // its switch.
+    ...Object.fromEntries(playlistAssetLtms.map((id) => [id, defaultOnPlaylistLtms.includes(id)]))
+  },
+  // The Hype each Arena division takes to leave (Core-Backend #423, tournaments/arena.js).
+  arenaDivisionHype: defaultArenaDivisionHype,
+  arenaScoring: defaultArenaScoring,
+  // The LTMs' original dates (Core-Backend #190, events/ltms.js): on, each runs only in its original window on the
+  // season's replay and on the builds Epic ran it on, whatever matchmakingModes says of it.
+  ltmOriginalDates: false,
+  // "All game modes" (events/ltms.js allGameModesOn): on, every default mode and LTM is on for every build that has it,
+  // over matchmakingModes and ltmOriginalDates, which stay as saved.
+  allGameModes: false,
+  // Close Encounters with Original dates on (Core-Backend #258): its whole day, or the hour of it chosen.
+  ltmCloseEncounters: { wholeDay: true, hour: 0 },
+  // 6.20's and 6.21's Fortnitemares Solo, Duos and Squads in the default modes' place while they're on (Core-Backend #348,
+  // events/ltms.js defaultReplacements), as Epic's lobby had them; off, the defaults stay beside them.
+  fortnitemaresReplacesDefaults: true,
+  // With Original dates on, Fortnitemares Duos' and Squads' launch-day outage on 6.20, 11:15 to 15:15 UTC on 24 October
+  // 2018 (Core-Backend #367, events/ltms.js fortnitemaresOutage): off, they run their whole window.
+  fortnitemaresOutage: false,
+  // A live event with its own playlist (Core-Backend #436, events/eventplaylists.js): its playlist alone in the lobby from
+  // shortly before it to its end, as Epic's was; off, the lobby keeps every mode.
+  lockEventPlaylists: true,
+  // Season 3's weekly challenges all at once (Core-Backend #207, profiles/challenges.js), not a week at a time on the
+  // season's replay.
+  challengesAllUnlocked: false,
+  // How each season's weekly challenges unlock (Core-Backend #219, profiles/challenges.js challengeUnlock), by season:
+  // {season3: {mode: "original" | "interval" | "manual", startDate, intervalDays, manualWeeks, weeksAvailable}}. A
+  // season without one keeps its original dates (or challengesAllUnlocked).
+  challengeUnlock: {},
+  // How an event's challenges unlock (Core-Backend #345, profiles/challenges.js eventChallengeUnlock), by its schedule:
+  // {schedule_fortnitemares: {mode: "original" | "manual", manualParts}}. One without settings keeps its original days.
+  eventChallengeUnlock: {},
+  // Complete the challenges that cannot be completed on the build (Core-Backend #269, profiles/challenges.js
+  // brokenChallenges), off by default.
+  completeBrokenChallenges: false,
+  // Each of the admin panel's regions (matchmaking/regions.js serverRegionCodes): NA's count all of North America, NAE's
+  // and NAW's their own (Core-Backend #123).
+  serverLimits: Object.fromEntries(serverRegionCodes.map((region) => [region, noLimits()]))
+};
+
+export const defaultMatchmakingModes = defaults.matchmakingModes;
+export const defaultServerLimits = defaults.serverLimits;
+export const defaultWarmupSeconds = defaults.warmupSeconds;
+// The default bots as an update (the Matchmaking tab's Reset Defaults): every mode's own count cleared (null) and its
+// lobby filling off (false), as an update keeps the counts and fills it doesn't name.
+export const defaultBots = () => ({ ...defaults.bots, modes: defaultBotModes(), modeCounts: Object.fromEntries(Object.keys(defaultBotModes()).map((id) => [id, null])),
+  fillLobby: Object.fromEntries(Object.keys(defaultBotModes()).map((id) => [id, false])) });
+
+export function sanitizeMatchmakingModes(input, current = defaultMatchmakingModes) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return JSON.parse(JSON.stringify(current));
+  return {
+    solo: typeof input.solo === "boolean" ? input.solo : (current.solo !== false),
+    duo: typeof input.duo === "boolean" ? input.duo : (current.duo !== false),
+    squad: typeof input.squad === "boolean" ? input.squad : (current.squad !== false),
+    fiftyFifty: typeof input.fiftyFifty === "boolean" ? input.fiftyFifty : (current.fiftyFifty !== false),
+    shootingTest: typeof input.shootingTest === "boolean" ? input.shootingTest : (current.shootingTest === true),
+    highExplosives: typeof input.highExplosives === "boolean" ? input.highExplosives : (current.highExplosives === true),
+    sneakySilencers: typeof input.sneakySilencers === "boolean" ? input.sneakySilencers : (current.sneakySilencers === true),
+    sniperShootout: typeof input.sniperShootout === "boolean" ? input.sniperShootout : (current.sniperShootout === true),
+    ...Object.fromEntries(["speedyStorm", "takeToTheSkies", "lotsaLoot", "blitz", "fiveByTwenty", "highJump", "useItOrLoseIt", "steadyStorm", "solidGold",
+      "skySupply", "shotguns", "blitzSolo", "blitzDuo", ...playlistAssetLtms].map((id) =>
+      [id, typeof input[id] === "boolean" ? input[id] : defaultOnPlaylistLtms.includes(id) ? current[id] !== false : current[id] === true]))
+  };
+}
+
+export function sanitizeServerLimits(input, current = defaultServerLimits) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return JSON.parse(JSON.stringify(current));
+  const result = JSON.parse(JSON.stringify(current));
+  for (const r of serverRegionCodes) {
+    if (input[r] && typeof input[r] === "object" && !Array.isArray(input[r])) {
+      result[r] = result[r] || noLimits();
+      for (const m of limitModes) {
+        if (input[r][m] !== undefined) {
+          const val = Number(input[r][m]);
+          result[r][m] = (Number.isInteger(val) && val >= 0 && val <= 1000) ? val : 0;
+        }
+      }
+    }
+  }
+  return result;
+}
+
+export const defaultEvents = defaults.events;
+
+export const eventModes = ["auto", "force_fortnitemares", "force_mutantstorms", "force_winter2017", "custom", "off"];
+
+function sanitizeEvents(input, current = defaults.events) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return JSON.parse(JSON.stringify(current));
+  const result = JSON.parse(JSON.stringify(current));
+
+  if (typeof input.mode === "string" && eventModes.includes(input.mode.trim().toLowerCase())) {
+    result.mode = input.mode.trim().toLowerCase();
+  }
+
+  if (Array.isArray(input.customFlags)) {
+    const seen = new Set();
+    const flags = [];
+    for (const flag of input.customFlags) {
+      const trimmed = typeof flag === "string" ? flag.trim() : "";
+      if (trimmed && trimmed.length <= 64 && !seen.has(trimmed.toLowerCase())) {
+        seen.add(trimmed.toLowerCase());
+        flags.push(trimmed);
+      }
+    }
+    result.customFlags = flags;
+  }
+
+  if (typeof input.hexsylvaniaGates === "string") {
+    const gateMode = input.hexsylvaniaGates.trim().toLowerCase();
+    if (gateMode === "standard" || gateMode === "open") result.hexsylvaniaGates = gateMode;
+  }
+
+  if (input.candyMultiplier !== undefined) {
+    const num = Number(input.candyMultiplier);
+    if (!isNaN(num) && num >= 0.1 && num <= 10.0) result.candyMultiplier = Math.round(num * 100) / 100;
+  }
+
+  if (input.stormAlertQuota !== undefined) {
+    const num = Number(input.stormAlertQuota);
+    if (Number.isInteger(num) && num >= 1 && num <= 999) result.stormAlertQuota = num;
+  }
+
+  if (input.stormTicketMultiplier !== undefined) {
+    const num = Number(input.stormTicketMultiplier);
+    if (!isNaN(num) && num >= 0.1 && num <= 10.0) result.stormTicketMultiplier = Math.round(num * 100) / 100;
+  }
+
+  if (input.candyPerLlama !== undefined) {
+    const num = Number(input.candyPerLlama);
+    if (Number.isInteger(num) && num >= 100 && num <= 5000) result.candyPerLlama = num;
+  }
+
+  if (typeof input.autoConvertCandy === "boolean") {
+    result.autoConvertCandy = input.autoConvertCandy;
+  }
+
+  if (input.snowflakePerLlama !== undefined) {
+    const num = Number(input.snowflakePerLlama);
+    if (Number.isInteger(num) && num >= 100 && num <= 5000) result.snowflakePerLlama = num;
+  }
+
+  if (typeof input.autoConvertStormTickets === "boolean") {
+    result.autoConvertStormTickets = input.autoConvertStormTickets;
+  }
+
+  if (input.rotationHour !== undefined) {
+    const num = Number(input.rotationHour);
+    if (Number.isInteger(num) && num >= 0 && num <= 23) result.rotationHour = num;
+  }
+
+  if (input.weeklyDurationDays !== undefined) {
+    const num = Number(input.weeklyDurationDays);
+    if (Number.isInteger(num) && num >= 1 && num <= 30) result.weeklyDurationDays = num;
+  }
+
+  if (input.customSeasonEnd !== undefined) {
+    if (input.customSeasonEnd === null || input.customSeasonEnd === "") {
+      result.customSeasonEnd = null;
+    } else if (typeof input.customSeasonEnd === "string") {
+      const parsed = Date.parse(input.customSeasonEnd);
+      if (!isNaN(parsed)) result.customSeasonEnd = new Date(parsed).toISOString();
+    }
+  }
+
+  if (input.seasonStarts && typeof input.seasonStarts === "object" && !Array.isArray(input.seasonStarts)) {
+    result.seasonStarts = { ...defaultSeasonStarts(), ...(result.seasonStarts ?? {}) };
+    for (const season of Object.keys(defaultSeasonStarts())) {
+      const value = input.seasonStarts[season];
+      if (value === null || value === "") result.seasonStarts[season] = null;
+      else if (typeof value === "string" && !isNaN(Date.parse(value))) result.seasonStarts[season] = new Date(Date.parse(value)).toISOString().slice(0, 10);
+    }
+  }
+
+  if (input.contentUpdates !== undefined) {
+    result.contentUpdates = sanitizeContentUpdates(input.contentUpdates, result.contentUpdates ?? defaultContentUpdates);
+  }
+
+  if (input.calendarCacheMinutes !== undefined) {
+    const num = Number(input.calendarCacheMinutes);
+    if (Number.isInteger(num) && num >= 5 && num <= 120) result.calendarCacheMinutes = num;
+  }
+
+  if (input.meteorStrike !== undefined) result.meteorStrike = sanitizeMeteorStrike(input.meteorStrike, result.meteorStrike ?? defaultMeteorStrikePhase);
+  if (input.iceKingSnow !== undefined) result.iceKingSnow = sanitizeIceKingSnow(input.iceKingSnow, result.iceKingSnow ?? defaultIceKingSnow);
+  // 8.51's Unvaulting's item (events/unvaulting.js unvaultedItems): "vote" (the servers' vote) or one of the pillars' names.
+  if (input.unvaultedItem !== undefined) result.unvaultedItem = ["vote", "GW.Tac", "GW.Grappler", "GW.DrumGun", "GW.Bouncer", "Plane", "GW.Sword"].includes(input.unvaultedItem)
+    ? input.unvaultedItem : (result.unvaultedItem ?? "vote");
+  if (input.siphon !== undefined) result.siphon = sanitizeSiphon(input.siphon, result.siphon ?? defaultSiphon);
+  if (input.spring2019 !== undefined) result.spring2019 = sanitizeSpring2019(input.spring2019, result.spring2019 ?? defaultSpring2019);
+  if (input.hexsylvania2019 !== undefined) result.hexsylvania2019 = sanitizeHexsylvania2019(input.hexsylvania2019, result.hexsylvania2019 ?? defaultHexsylvania2019);
+  if (input.fortbytes !== undefined) result.fortbytes = sanitizeFortbytes(input.fortbytes, result.fortbytes ?? defaultFortbytes);
+  if (input.theEndBlackHole !== undefined) result.theEndBlackHole = ["on", "off"].includes(input.theEndBlackHole) ? input.theEndBlackHole : (result.theEndBlackHole ?? "on");
+  if (input.battleBus !== undefined) result.battleBus = sanitizeBattleBus(input.battleBus, result.battleBus ?? defaultBattleBus);
+  if (input.rocketLaunch !== undefined) result.rocketLaunch = sanitizeRocketLaunch(input.rocketLaunch, result.rocketLaunch ?? defaultRocketLaunch);
+  if (input.season4Flags !== undefined) result.season4Flags = sanitizeSeason4Flags(input.season4Flags, result.season4Flags ?? defaultSeason4Flags);
+  if (input.datedFlags !== undefined) result.datedFlags = sanitizeDatedFlags(input.datedFlags, result.datedFlags ?? defaultDatedFlags);
+  if (input.stormDestruction !== undefined) result.stormDestruction = sanitizeStormDestruction(input.stormDestruction, result.stormDestruction ?? defaultStormDestruction);
+
+  return result;
+}
+
+// Who may cheat: the modes, and how long one entry of cheatAccounts may be.
+export const cheatModes = ["everyone", "admins", "off"];
+const maxCheatAccount = 64;
+const cheatMode = (value) => (typeof value === "string" && cheatModes.includes(value.trim().toLowerCase()) ? value.trim().toLowerCase() : undefined);
+
+// cheatAccounts: account ids or display names, trimmed, without blanks or the same one twice (in any case); undefined
+// when it isn't a list.
+function cheatAccounts(list) {
+  if (!Array.isArray(list)) return undefined;
+  const seen = new Set();
+  const result = [];
+  for (const entry of list) {
+    const name = typeof entry === "string" ? entry.trim() : "";
+    if (!name || name.length > maxCheatAccount || seen.has(name.toLowerCase())) continue;
+    seen.add(name.toLowerCase());
+    result.push(name);
+  }
+  return result;
+}
+
+// The Storm Shields by their outpost item (UFortZoneTheme CloudSaveItemDefinition, OutpostCore_PvE_01..04).
+export const stormShields = {
+  stonewood: "Outpost:outpostcore_pve_01",
+  plankerton: "Outpost:outpostcore_pve_02",
+  cannyValley: "Outpost:outpostcore_pve_03",
+  twinePeaks: "Outpost:outpostcore_pve_04"
+};
+
+// A structure limit: a whole number from 1 to maxStructureLimit, null for none (blank clears it), or undefined for
+// anything else.
+export const maxStructureLimit = 100000;
+// challengeUnlock's seasons (Core-Backend #219): each given season's settings over its current ones. The weeks are held
+// to the season's own count where they're used (profiles/challenges.js challengeUnlock).
+const challengeModeNames = ["original", "interval", "manual"];
+function challengeUnlockValue(input, current = {}) {
+  if (!input || typeof input !== "object") return current;
+  const result = { ...current };
+  for (const [key, value] of Object.entries(input)) {
+    if (!/^season\d+$/.test(key) || !value || typeof value !== "object") continue;
+    const entry = { ...(current[key] ?? {}) };
+    if (challengeModeNames.includes(value.mode)) entry.mode = value.mode;
+    if (typeof value.startDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value.startDate) && !Number.isNaN(Date.parse(`${value.startDate}T00:00:00Z`))) entry.startDate = value.startDate;
+    if (typeof value.startTime === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(value.startTime)) entry.startTime = value.startTime;
+    const whole = (name, low, high) => {
+      const num = Number(value[name]);
+      if (value[name] !== undefined && value[name] !== null && Number.isInteger(num) && num >= low && num <= high) entry[name] = num;
+    };
+    whole("intervalDays", 1, 60);
+    whole("manualWeeks", 0, 52);
+    whole("weeksAvailable", 1, 52);
+    result[key] = entry;
+  }
+  return result;
+}
+
+// eventChallengeUnlock's schedules (Core-Backend #345): each given schedule's settings over its current ones. The parts are
+// held to the schedule's own count where they're used (profiles/challenges.js eventChallengeUnlock).
+const eventChallengeModeNames = ["original", "manual"];
+function eventChallengeUnlockValue(input, current = {}) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return current;
+  const result = { ...current };
+  for (const [key, value] of Object.entries(input)) {
+    if (!/^[a-z0-9_]{1,64}$/.test(key) || !value || typeof value !== "object") continue;
+    const entry = { ...(current[key] ?? {}) };
+    if (eventChallengeModeNames.includes(value.mode)) entry.mode = value.mode;
+    const parts = Number(value.manualParts);
+    if (value.manualParts !== undefined && value.manualParts !== null && Number.isInteger(parts) && parts >= 0 && parts <= 52) entry.manualParts = parts;
+    result[key] = entry;
+  }
+  return result;
+}
+
+// The mode select tiles' pictures (Core-Backend #260, services/content/playlistimages.js): {playlistName: image}, each a
+// non-empty string the admin route checked (an http(s) URL or an upload). undefined when there are none.
+function playlistImageMap(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const entries = Object.entries(value).filter(([playlistName, image]) => /^Playlist_\w{1,64}$/.test(playlistName)
+    && typeof image === "string" && image.trim() && image.length <= 2048).map(([playlistName, image]) => [playlistName, image.trim()]);
+  return entries.length ? Object.fromEntries(entries) : undefined;
+}
+
+// The Creative lobby's featured creations (Core-Backend #453, admin/creative.js): the content page's creativeFeatures ads.
+const creativeFeatureKeys = ["header", "sub_header", "description", "creator_name", "island_code", "ad_type", "image"];
+function creativeFeatureList(value) {
+  if (!Array.isArray(value)) return undefined;
+  const list = value.filter((entry) => entry && typeof entry === "object").slice(0, 20)
+    .map((entry) => Object.fromEntries(creativeFeatureKeys.map((key) => [key, String(entry[key] ?? "").slice(0, key === "image" ? 2048 : 512)])));
+  return list.length ? list : undefined;
+}
+
+// 10.40's Creative island LTMs' codes (Core-Backend #466, admin/creative.js): {<PlaylistName>: [island codes]}, the
+// hotfix's PlaylistCuratedContent (services/links/islands.js).
+function creativeLtmIslandMap(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const entries = Object.entries(value).filter(([playlistName, codes]) => /^Playlist_Creative_\w{1,64}$/.test(playlistName) && Array.isArray(codes))
+    .map(([playlistName, codes]) => [playlistName, codes.filter((code) => typeof code === "string" && /^\d{4}-\d{4}-\d{4}$/.test(code)).slice(0, 16)])
+    .filter(([, codes]) => codes.length);
+  return entries.length ? Object.fromEntries(entries) : undefined;
+}
+
+// The Creative hub's featured island (PongooDev/CoreV2#853, services/links/islands.js playlistCuratedHub): a code, or none.
+function creativeHubCode(value) {
+  return typeof value === "string" && /^\d{4}-\d{4}-\d{4}$/.test(value) ? value : undefined;
+}
+
+function structureLimitValue(value) {
+  if (value === null || (typeof value === "string" && !value.trim())) return null;
+  const limit = typeof value === "string" ? Number(value) : value;
+  return Number.isInteger(limit) && limit >= 1 && limit <= maxStructureLimit ? limit : undefined;
+}
+
+// The Storm Shields' own limits in limits, over current: a valid one is set, null or blank removes it, anything else
+// (or a name that isn't a Storm Shield) is ignored.
+function structureLimits(limits, current = {}) {
+  const result = { ...current };
+  if (!limits || typeof limits !== "object" || Array.isArray(limits)) return result;
+  for (const name of Object.keys(stormShields)) {
+    if (!(name in limits)) continue;
+    const limit = structureLimitValue(limits[name]);
+    if (limit === null) delete result[name];
+    else if (limit !== undefined) result[name] = limit;
+  }
+  return result;
+}
+
+// The matchmaking waits: a gather time from 0 to maxGatherSeconds, a warmup from minWarmupSeconds to maxWarmupSeconds
+// or null for the game's own (blank clears it), undefined for anything else.
+export const maxGatherSeconds = 300;
+export const minWarmupSeconds = 10;
+export const maxWarmupSeconds = 1800;
+function gatherSeconds(value) {
+  const seconds = typeof value === "string" && value.trim() ? Number(value) : value;
+  return Number.isInteger(seconds) && seconds >= 0 && seconds <= maxGatherSeconds ? seconds : undefined;
+}
+// The admin panel's sidebar width (#283), in CSS pixels: a finite number, rounded and kept from 64 (collapsed to icons)
+// to 420, or undefined for anything else.
+export const minSidebarWidth = 64;
+export const maxSidebarWidth = 420;
+export function sidebarWidthValue(value) {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.min(Math.max(Math.round(value), minSidebarWidth), maxSidebarWidth) : undefined;
+}
+// Supercharged XP (11.00+): each field on its own, an invalid one keeping its previous value; null is the season's.
+export const maxSuperchargedMultiplier = 20;
+export const maxSuperchargedXp = 10000000;
+export function superchargedXpValue(value, base = defaults.superchargedXp) {
+  const given = value && typeof value === "object" && !Array.isArray(value) ? value : {};
+  const field = (name, valid) => {
+    if (!Object.hasOwn(given, name)) return base?.[name] ?? null;
+    const raw = typeof given[name] === "string" && given[name].trim() ? Number(given[name]) : given[name];
+    if (raw === null || raw === "") return null;
+    return valid(raw) ? raw : base?.[name] ?? null;
+  };
+  return {
+    enabled: typeof given.enabled === "boolean" ? given.enabled : base?.enabled !== false,
+    multiplier: field("multiplier", (number) => typeof number === "number" && Number.isFinite(number) && number >= 1 && number <= maxSuperchargedMultiplier),
+    maxAccrue: field("maxAccrue", (number) => Number.isInteger(number) && number >= 0 && number <= maxSuperchargedXp),
+    medalXp: field("medalXp", (number) => Number.isInteger(number) && number >= 0 && number <= maxSuperchargedXp)
+  };
+}
+export const maxMatchStartBufferSeconds = 120;
+function matchStartBufferValue(value) {
+  const seconds = typeof value === "string" && value.trim() ? Number(value) : value;
+  return Number.isInteger(seconds) && seconds >= 0 && seconds <= maxMatchStartBufferSeconds ? seconds : undefined;
+}
+// The player bots (CoreV2 #233): each field on its own, an invalid one keeping its previous value (base).
+function botInteger(value, min, max, base) {
+  const number = typeof value === "string" && value.trim() ? Number(value) : value;
+  return Number.isInteger(number) && number >= min && number <= max ? number : base;
+}
+function botsValue(value, base) {
+  const given = value && typeof value === "object" && !Array.isArray(value) ? value : {};
+  return {
+    forcePlayerAIs: typeof given.forcePlayerAIs === "boolean" ? given.forcePlayerAIs : base.forcePlayerAIs,
+    count: botInteger(given.count, 0, 100, base.count),
+    level: botInteger(given.level, 1, 10, base.level),
+    startingHealth: botInteger(given.startingHealth, 1, 100, base.startingHealth),
+    startingShield: botInteger(given.startingShield, 0, 100, base.startingShield),
+    eliminationsCountForQuests: typeof given.eliminationsCountForQuests === "boolean" ? given.eliminationsCountForQuests : base.eliminationsCountForQuests,
+    // The percent chance a bot takes on another bot it sees (CoreV2 #233); the gameserver doubles it late in a match.
+    botFightChance: botInteger(given.botFightChance, 0, 100, base.botFightChance),
+    // Bots on the teams of players whose party fills (CoreV2 #233), on or off whatever forcePlayerAIs is.
+    fillPlayerTeams: typeof given.fillPlayerTeams === "boolean" ? given.fillPlayerTeams : base.fillPlayerTeams,
+    // The game modes they play in (Core-Backend #352), each switch on its own: a settings file from before them, and a
+    // mode added since, take the base's (every mode on by default).
+    modes: sanitizeBotModes(given.modes, base.modes),
+    // Each mode's own count (#352), none by default: the shared count.
+    modeCounts: sanitizeBotModeCounts(given.modeCounts, base.modeCounts),
+    // The modes whose lobbies bots fill (#352), none by default.
+    fillLobby: sanitizeBotFillLobby(given.fillLobby, base.fillLobby),
+    // No bots in custom matchmaking matches (#352), on unless turned off.
+    noCustomMatchBots: typeof given.noCustomMatchBots === "boolean" ? given.noCustomMatchBots : base.noCustomMatchBots !== false
+  };
+}
+function warmupSecondsValue(value) {
+  if (value === null || (typeof value === "string" && !value.trim())) return null;
+  const seconds = typeof value === "string" ? Number(value) : value;
+  return Number.isInteger(seconds) && seconds >= minWarmupSeconds && seconds <= maxWarmupSeconds ? seconds : undefined;
+}
+
+// A reward amount: a whole number of V-Bucks from 0 to maxReward, or undefined for anything else.
+export const maxReward = 100000;
+function rewardAmount(value) {
+  const amount = typeof value === "string" && value.trim() ? Number(value) : value;
+  return Number.isInteger(amount) && amount >= 0 && amount <= maxReward ? amount : undefined;
+}
+
+// The Battle Royale modes that pay V-Bucks, by their playlist: the stats' main playlists (stats/store.js) and 1.10's
+// 50v50 (events/fiftyfifty.js), whose two teams place 1st and 2nd; no other playlist pays. A placement tier is "top"
+// places 1 to maxPlacementTop, at most maxPlacementTiers of them a mode.
+export const rewardModes = { solo: 2, duos: 10, squads: 9, fiftyFifty: 11 };
+export const maxPlacementTop = 100;
+export const maxPlacementTiers = 10;
+const noRewards = () => Object.fromEntries(Object.keys(rewardModes).map((mode) => [mode, { perKill: 0, perWin: 0, placements: [] }]));
+
+// A mode's placement tiers: whole places and amounts, one tier a place (the last given wins), from the best place
+// down, without the ones that pay nothing; undefined when it isn't a list or anything in it is out of range, so a
+// mistyped tier doesn't quietly drop.
+function placementTiers(list) {
+  if (!Array.isArray(list) || list.length > maxPlacementTiers) return undefined;
+  const tiers = new Map();
+  for (const tier of list) {
+    const top = typeof tier?.top === "string" && tier.top.trim() ? Number(tier.top) : tier?.top;
+    const vbucks = rewardAmount(tier?.vbucks);
+    if (!Number.isInteger(top) || top < 1 || top > maxPlacementTop || vbucks === undefined) return undefined;
+    tiers.set(top, vbucks);
+  }
+  return [...tiers].filter(([, vbucks]) => vbucks > 0).sort(([a], [b]) => a - b).map(([top, vbucks]) => ({ top, vbucks }));
+}
+
+// battleRoyaleRewards' amounts over current: each mode's perKill, perWin and placements are set when valid and kept
+// otherwise.
+function battleRoyaleRewards(rewards, current = noRewards()) {
+  const result = JSON.parse(JSON.stringify(current));
+  if (!rewards || typeof rewards !== "object" || Array.isArray(rewards)) return result;
+  for (const mode of Object.keys(rewardModes)) {
+    const given = rewards[mode];
+    if (!given || typeof given !== "object") continue;
+    for (const key of ["perKill", "perWin"]) result[mode][key] = rewardAmount(given[key]) ?? result[mode][key];
+    result[mode].placements = placementTiers(given.placements) ?? result[mode].placements;
+  }
+  return result;
+}
+
+// #100's amounts, one kill and win amount for every playlist (vbucksPerKill, vbucksPerWin), as the same for each mode:
+// what a settings.json from before #124 that had them on, or a config.json that still names them, means.
+function legacyRewards(source, current) {
+  const amounts = {};
+  for (const [key, name] of [["vbucksPerKill", "perKill"], ["vbucksPerWin", "perWin"]]) {
+    const amount = rewardAmount(source[key]);
+    if (amount !== undefined) amounts[name] = amount;
+  }
+  return Object.keys(amounts).length
+    ? battleRoyaleRewards(Object.fromEntries(Object.keys(rewardModes).map((mode) => [mode, amounts])), current)
+    : current;
+}
+
+export function createSettingsStore(dataDir) {
+  const file = dataDir && path.join(dataDir, "settings.json");
+  const settings = {
+    ...defaults,
+    allowedHostingIps: [...defaults.allowedHostingIps],
+    battleRoyaleRewards: noRewards(),
+    events: JSON.parse(JSON.stringify(defaults.events)),
+    battlepass: JSON.parse(JSON.stringify(defaults.battlepass)),
+    matchmakingModes: JSON.parse(JSON.stringify(defaults.matchmakingModes)),
+    matchmakingModesRevision,
+    arenaDivisionHype: [...defaultArenaDivisionHype],
+    arenaScoring: arenaScoringValue(defaultArenaScoring),
+    serverLimits: JSON.parse(JSON.stringify(defaults.serverLimits)),
+    bots: { ...defaults.bots, modes: defaultBotModes(), modeCounts: {}, fillLobby: {}, noCustomMatchBots: true },
+    creators: [],
+    creativePublishAccounts: []
+  };
+
+  if (file && fs.existsSync(file)) {
+    try {
+      const loaded = readJson(file);
+      Object.assign(settings, loaded);
+      if (typeof loaded.battleRoyaleVbucks !== "boolean") settings.battleRoyaleVbucks = defaults.battleRoyaleVbucks;
+      if (typeof loaded.battleRoyaleNewsEnabled === "boolean") settings.battleRoyaleNewsEnabled = loaded.battleRoyaleNewsEnabled;
+      if (typeof loaded.loginMessageEnabled === "boolean") settings.loginMessageEnabled = loaded.loginMessageEnabled;
+      if (typeof loaded.defaultFoundersAccess === "boolean") settings.defaultFoundersAccess = loaded.defaultFoundersAccess;
+      if (typeof loaded.remoteAdmin === "boolean") settings.remoteAdmin = loaded.remoteAdmin;
+      if (typeof loaded.ltmOriginalDates !== "boolean") settings.ltmOriginalDates = defaults.ltmOriginalDates;
+      if (typeof loaded.allGameModes !== "boolean") settings.allGameModes = defaults.allGameModes;
+      settings.ltmCloseEncounters = closeEncountersValue(loaded.ltmCloseEncounters, defaults.ltmCloseEncounters);
+      settings.sidebarWidth = sidebarWidthValue(loaded.sidebarWidth) ?? defaults.sidebarWidth;
+      if (typeof loaded.challengesAllUnlocked !== "boolean") settings.challengesAllUnlocked = defaults.challengesAllUnlocked;
+      settings.challengeUnlock = challengeUnlockValue(loaded.challengeUnlock, {});
+      settings.eventChallengeUnlock = eventChallengeUnlockValue(loaded.eventChallengeUnlock, {});
+      settings.fortnitemaresReplacesDefaults = loaded.fortnitemaresReplacesDefaults !== false;
+      settings.fortnitemaresOutage = loaded.fortnitemaresOutage === true;
+      settings.lockEventPlaylists = loaded.lockEventPlaylists !== false;
+      settings.completeBrokenChallenges = loaded.completeBrokenChallenges === true;
+      if (loaded.matchmakingModes && typeof loaded.matchmakingModes === "object") {
+        settings.matchmakingModes = sanitizeMatchmakingModes(loaded.matchmakingModes, defaults.matchmakingModes);
+        if (!(Number(loaded.matchmakingModesRevision) >= 1)) for (const id of defaultOnPlaylistLtms) settings.matchmakingModes[id] = true;
+      }
+      settings.matchmakingModesRevision = matchmakingModesRevision;
+      settings.arenaDivisionHype = arenaDivisionHypeValue(loaded.arenaDivisionHype);
+      settings.arenaScoring = arenaScoringValue(loaded.arenaScoring);
+      if (loaded.serverLimits && typeof loaded.serverLimits === "object") {
+        settings.serverLimits = sanitizeServerLimits(loaded.serverLimits, defaults.serverLimits);
+      }
+      // Before #124 the amounts were #100's, which kept paying only where they were turned on.
+      settings.battleRoyaleRewards = loaded.battleRoyaleRewards && typeof loaded.battleRoyaleRewards === "object"
+        ? battleRoyaleRewards(loaded.battleRoyaleRewards)
+        : loaded.battleRoyaleVbucks === true ? legacyRewards(loaded, noRewards()) : noRewards();
+      delete settings.vbucksPerKill;
+      delete settings.vbucksPerWin;
+      settings.structureLimit = structureLimitValue(loaded.structureLimit) ?? null;
+      settings.structureLimits = structureLimits(loaded.structureLimits);
+      settings.cheats = cheatMode(loaded.cheats) ?? defaults.cheats;
+      settings.cheatAccounts = cheatAccounts(loaded.cheatAccounts) ?? [];
+      settings.creators = sanitizeCreators(loaded.creators) ?? withLegacyNames([], sanitizeCreatorNames(loaded.creatorNames) ?? []);
+      delete settings.creatorNames;
+      settings.creativePublishAccounts = sanitizePublishAccounts(loaded.creativePublishAccounts) ?? [];
+      settings.creatorPayoutPercent = payoutPercentValue(loaded.creatorPayoutPercent) ?? defaultPayoutPercent;
+      settings.creatorTwitchPrimePacks = loaded.creatorTwitchPrimePacks !== false;
+      settings.hideEmptyEventsTab = loaded.hideEmptyEventsTab === true;
+      settings.matchmakingGatherSeconds = gatherSeconds(loaded.matchmakingGatherSeconds) ?? defaults.matchmakingGatherSeconds;
+      // A blank (null) length saved stays the game's; one missing or out of range is the default.
+      const warmup = warmupSecondsValue(loaded.warmupSeconds);
+      settings.warmupSeconds = warmup === undefined ? defaults.warmupSeconds : warmup;
+      settings.lateJoin = loaded.lateJoin === true;
+      settings.bots = botsValue(loaded.bots, defaults.bots);
+      settings.regionFallback = loaded.regionFallback !== false;
+      settings.vbuckPacks = loaded.vbuckPacks !== false;
+      settings.vivoxVoice = loaded.vivoxVoice !== false;
+      settings.gifting = loaded.gifting !== false;
+      settings.giftingBattlePass = loaded.giftingBattlePass === true;
+      settings.giftingOriginalDates = loaded.giftingOriginalDates === true;
+      settings.giftingFriendDays = giftingFriendDaysValue(loaded.giftingFriendDays) ?? defaultGiftingFriendDays;
+      settings.purchaseMode = loaded.purchaseMode === "code" ? "code" : "free";
+      settings.twitchPrimePack = loaded.twitchPrimePack === true;
+      settings.chapterTwoIntro = apolloIntroModeValue(loaded.chapterTwoIntro) ?? defaultApolloIntro;
+      settings.superchargedXp = superchargedXpValue(loaded.superchargedXp);
+      settings.creativeEarlyAccess = loaded.creativeEarlyAccess !== false;
+      settings.matchStartCountdown = loaded.matchStartCountdown !== false;
+      settings.matchStartBufferSeconds = matchStartBufferValue(loaded.matchStartBufferSeconds) ?? defaults.matchStartBufferSeconds;
+      settings.serverRegions = regionList(loaded.serverRegions ?? loaded.serverRegion) ?? [];
+      delete settings.serverRegion;
+      settings.allowedHostingIps = hostingIps(loaded.allowedHostingIps) ?? [...defaults.allowedHostingIps];
+      settings.regionHostingIps = regionHostingIps(loaded.regionHostingIps) ?? {};
+      settings.regionPingServers = regionPingServers(loaded.regionPingServers) ?? {};
+      settings.customMatchServers = customMatchServers(loaded.customMatchServers) ?? [];
+      settings.customMatchFallback = loaded.customMatchFallback === true;
+      settings.serverGameModes = serverModeRules(loaded.serverGameModes) ?? [];
+      settings.customMatchNoRewards = loaded.customMatchNoRewards !== false;
+      settings.allowedBuilds = allowedBuildList(loaded.allowedBuilds) ?? null;
+      if (loaded.battleRoyaleNews && typeof loaded.battleRoyaleNews === "object") {
+        settings.battleRoyaleNews = {
+          title: String(loaded.battleRoyaleNews.title ?? ""),
+          body: String(loaded.battleRoyaleNews.body ?? ""),
+          image: String(loaded.battleRoyaleNews.image ?? "")
+        };
+      }
+      const loadedPlaylistImages = playlistImageMap(loaded.playlistImages);
+      if (loadedPlaylistImages) settings.playlistImages = loadedPlaylistImages;
+      const loadedCreativeFeatures = creativeFeatureList(loaded.creativeFeatures);
+      if (loadedCreativeFeatures) settings.creativeFeatures = loadedCreativeFeatures;
+      const loadedCreativeLtmIslands = creativeLtmIslandMap(loaded.creativeLtmIslands);
+      if (loadedCreativeLtmIslands) settings.creativeLtmIslands = loadedCreativeLtmIslands;
+      const loadedCreativeHub = creativeHubCode(loaded.creativeFeaturedHub);
+      if (loadedCreativeHub) settings.creativeFeaturedHub = loadedCreativeHub;
+      if (loaded.lobbyNotice && typeof loaded.lobbyNotice === "object") {
+        settings.lobbyNotice = {
+          enabled: loaded.lobbyNotice.enabled === true,
+          title: String(loaded.lobbyNotice.title ?? ""),
+          body: String(loaded.lobbyNotice.body ?? "")
+        };
+      }
+      if (loaded.loginMessage && typeof loaded.loginMessage === "object") {
+        settings.loginMessage = {
+          title: String(loaded.loginMessage.title ?? ""),
+          body: String(loaded.loginMessage.body ?? "")
+        };
+      }
+      if (loaded.subgameSelect && typeof loaded.subgameSelect === "object") {
+        const stw = loaded.subgameSelect.saveTheWorld && typeof loaded.subgameSelect.saveTheWorld === "object" ? {
+          title: String(loaded.subgameSelect.saveTheWorld.title ?? ""),
+          body: String(loaded.subgameSelect.saveTheWorld.body ?? "")
+        } : undefined;
+        const br = loaded.subgameSelect.battleRoyale && typeof loaded.subgameSelect.battleRoyale === "object" ? {
+          title: String(loaded.subgameSelect.battleRoyale.title ?? ""),
+          body: String(loaded.subgameSelect.battleRoyale.body ?? "")
+        } : undefined;
+        if (stw || br) settings.subgameSelect = { saveTheWorld: stw, battleRoyale: br };
+      }
+      if (loaded.itemShop && typeof loaded.itemShop === "object") {
+        settings.itemShop = {
+          mode: ["fnbr", "random", "custom"].includes(loaded.itemShop.mode) ? loaded.itemShop.mode : "fnbr",
+          rotationHour: Number.isInteger(loaded.itemShop.rotationHour) && loaded.itemShop.rotationHour >= 0 && loaded.itemShop.rotationHour <= 23 ? loaded.itemShop.rotationHour : 0,
+          weeklyDurationDays: Number.isInteger(loaded.itemShop.weeklyDurationDays) && loaded.itemShop.weeklyDurationDays >= 1 && loaded.itemShop.weeklyDurationDays <= 30 ? loaded.itemShop.weeklyDurationDays : 7,
+          custom: loaded.itemShop.custom && typeof loaded.itemShop.custom === "object" ? {
+            featured: Array.isArray(loaded.itemShop.custom.featured) ? loaded.itemShop.custom.featured : [],
+            daily: Array.isArray(loaded.itemShop.custom.daily) ? loaded.itemShop.custom.daily : []
+          } : undefined,
+          random: loaded.itemShop.random && typeof loaded.itemShop.random === "object" ? {
+            seed: String(loaded.itemShop.random.seed ?? "core_shop_seed_0"),
+            rerolledAt: loaded.itemShop.random.rerolledAt ? String(loaded.itemShop.random.rerolledAt) : undefined
+          } : undefined
+        };
+      }
+      settings.events = sanitizeEvents(loaded.events, defaults.events);
+      settings.battlepass = sanitizeBattlePass(loaded.battlepass, defaults.battlepass);
+      if (loaded.seasonalEvents === false && !loaded.events?.mode) {
+        settings.events.mode = "off";
+      }
+    } catch {
+      // Corrupt file falls back to defaults
+    }
+  }
+
+  function save() {
+    if (file) writeJson(file, settings);
+  }
+
+  return {
+    get() {
+      return {
+        ...settings,
+        defaultFoundersAccess: settings.defaultFoundersAccess !== false,
+        remoteAdmin: settings.remoteAdmin === true,
+        allowedHostingIps: [...(settings.allowedHostingIps ?? defaults.allowedHostingIps)],
+        regionHostingIps: JSON.parse(JSON.stringify(settings.regionHostingIps ?? {})),
+        regionPingServers: JSON.parse(JSON.stringify(settings.regionPingServers ?? {})),
+        customMatchServers: JSON.parse(JSON.stringify(settings.customMatchServers ?? [])),
+        customMatchFallback: settings.customMatchFallback === true,
+        serverGameModes: JSON.parse(JSON.stringify(settings.serverGameModes ?? [])),
+        customMatchNoRewards: settings.customMatchNoRewards !== false,
+        allowedBuilds: settings.allowedBuilds ? [...settings.allowedBuilds] : null,
+        structureLimits: { ...settings.structureLimits },
+        battleRoyaleRewards: JSON.parse(JSON.stringify(settings.battleRoyaleRewards)),
+        cheatAccounts: [...settings.cheatAccounts],
+        creators: (settings.creators ?? []).map((creator) => ({ ...creator })),
+        creativePublishAccounts: [...(settings.creativePublishAccounts ?? [])],
+        battleRoyaleNewsEnabled: typeof settings.battleRoyaleNewsEnabled === "boolean" ? settings.battleRoyaleNewsEnabled : undefined,
+        battleRoyaleNews: settings.battleRoyaleNews ? { ...settings.battleRoyaleNews } : undefined,
+        loginMessage: settings.loginMessage ? { ...settings.loginMessage } : undefined,
+        lobbyNotice: settings.lobbyNotice ? { ...settings.lobbyNotice } : undefined,
+        playlistImages: settings.playlistImages ? { ...settings.playlistImages } : undefined,
+        creativeFeatures: settings.creativeFeatures ? settings.creativeFeatures.map((entry) => ({ ...entry })) : undefined,
+        creativeLtmIslands: settings.creativeLtmIslands ? JSON.parse(JSON.stringify(settings.creativeLtmIslands)) : undefined,
+        creativeFeaturedHub: settings.creativeFeaturedHub ?? undefined,
+        subgameSelect: settings.subgameSelect ? JSON.parse(JSON.stringify(settings.subgameSelect)) : undefined,
+        itemShop: settings.itemShop ? JSON.parse(JSON.stringify(settings.itemShop)) : { mode: "fnbr", rotationHour: 0, weeklyDurationDays: 7 },
+        events: JSON.parse(JSON.stringify(settings.events ?? defaults.events)),
+        battlepass: JSON.parse(JSON.stringify(settings.battlepass ?? defaults.battlepass)),
+        challengeUnlock: JSON.parse(JSON.stringify(settings.challengeUnlock ?? {})),
+        eventChallengeUnlock: JSON.parse(JSON.stringify(settings.eventChallengeUnlock ?? {}))
+      };
+    },
+
+    update(partial = {}) {
+      if (typeof partial.requirePassword === "boolean") settings.requirePassword = partial.requirePassword;
+      if (typeof partial.allowRegistration === "boolean") settings.allowRegistration = partial.allowRegistration;
+      if (typeof partial.showItemImages === "boolean") settings.showItemImages = partial.showItemImages;
+      if (typeof partial.allowAutoRegistration === "boolean") settings.allowAutoRegistration = partial.allowAutoRegistration;
+      if (typeof partial.requireHardwareId === "boolean") settings.requireHardwareId = partial.requireHardwareId;
+      if (partial.battlepass && typeof partial.battlepass === "object") {
+        settings.battlepass = sanitizeBattlePass(partial.battlepass, settings.battlepass ?? defaults.battlepass);
+      }
+      if (partial.events && typeof partial.events === "object") {
+        settings.events = sanitizeEvents(partial.events, settings.events ?? defaults.events);
+        settings.seasonalEvents = settings.events.mode !== "off";
+        if (settings.itemShop) {
+          if (settings.events.rotationHour !== undefined) settings.itemShop.rotationHour = settings.events.rotationHour;
+          if (settings.events.weeklyDurationDays !== undefined) settings.itemShop.weeklyDurationDays = settings.events.weeklyDurationDays;
+        }
+      }
+      if (typeof partial.seasonalEvents === "boolean") {
+        settings.seasonalEvents = partial.seasonalEvents;
+        if (!partial.events) {
+          settings.events = settings.events ?? JSON.parse(JSON.stringify(defaults.events));
+          if (partial.seasonalEvents === false && settings.events.mode !== "off") settings.events.mode = "off";
+          else if (partial.seasonalEvents === true && settings.events.mode === "off") settings.events.mode = "auto";
+        }
+      }
+      if (typeof partial.defaultFoundersAccess === "boolean") {
+        settings.defaultFoundersAccess = partial.defaultFoundersAccess;
+      } else if (partial.defaultFoundersAccess === null) {
+        delete settings.defaultFoundersAccess;
+      }
+      if (typeof partial.battleRoyaleVbucks === "boolean") settings.battleRoyaleVbucks = partial.battleRoyaleVbucks;
+      if (typeof partial.remoteAdmin === "boolean") settings.remoteAdmin = partial.remoteAdmin;
+      if (typeof partial.battleRoyaleNewsEnabled === "boolean") {
+        settings.battleRoyaleNewsEnabled = partial.battleRoyaleNewsEnabled;
+      } else if (partial.battleRoyaleNewsEnabled === null) {
+        delete settings.battleRoyaleNewsEnabled;
+      }
+      if (typeof partial.loginMessageEnabled === "boolean") {
+        settings.loginMessageEnabled = partial.loginMessageEnabled;
+      } else if (partial.loginMessageEnabled === null) {
+        delete settings.loginMessageEnabled;
+      }
+      if (sidebarWidthValue(partial.sidebarWidth) !== undefined) {
+        settings.sidebarWidth = sidebarWidthValue(partial.sidebarWidth);
+      } else if (partial.sidebarWidth === null) {
+        settings.sidebarWidth = defaults.sidebarWidth;
+      }
+      settings.battleRoyaleRewards = battleRoyaleRewards(partial.battleRoyaleRewards, legacyRewards(partial, settings.battleRoyaleRewards));
+      const structureLimit = structureLimitValue(partial.structureLimit);
+      if (partial.structureLimit !== undefined && structureLimit !== undefined) settings.structureLimit = structureLimit;
+      settings.structureLimits = structureLimits(partial.structureLimits, settings.structureLimits);
+      settings.cheats = cheatMode(partial.cheats) ?? settings.cheats;
+      settings.cheatAccounts = cheatAccounts(partial.cheatAccounts) ?? settings.cheatAccounts;
+      if (partial.creators !== undefined) settings.creators = sanitizeCreators(partial.creators) ?? settings.creators ?? [];
+      settings.creativePublishAccounts = sanitizePublishAccounts(partial.creativePublishAccounts) ?? settings.creativePublishAccounts ?? [];
+      // The old way (config.json's creatorNames, scripts): the creators without an account become these names.
+      const legacyNames = sanitizeCreatorNames(partial.creatorNames);
+      if (legacyNames) settings.creators = withLegacyNames(settings.creators, legacyNames);
+      const payout = payoutPercentValue(partial.creatorPayoutPercent);
+      if (payout !== undefined) settings.creatorPayoutPercent = payout;
+      if (typeof partial.creatorTwitchPrimePacks === "boolean") settings.creatorTwitchPrimePacks = partial.creatorTwitchPrimePacks;
+      if (typeof partial.hideEmptyEventsTab === "boolean") settings.hideEmptyEventsTab = partial.hideEmptyEventsTab;
+      settings.matchmakingGatherSeconds = gatherSeconds(partial.matchmakingGatherSeconds) ?? settings.matchmakingGatherSeconds;
+      const warmup = warmupSecondsValue(partial.warmupSeconds);
+      if (partial.warmupSeconds !== undefined && warmup !== undefined) settings.warmupSeconds = warmup;
+      if (typeof partial.lateJoin === "boolean") settings.lateJoin = partial.lateJoin;
+      if (partial.bots !== undefined) settings.bots = botsValue(partial.bots, settings.bots);
+      if (typeof partial.ltmOriginalDates === "boolean") settings.ltmOriginalDates = partial.ltmOriginalDates;
+      if (typeof partial.allGameModes === "boolean") settings.allGameModes = partial.allGameModes;
+      if (partial.ltmCloseEncounters !== undefined) settings.ltmCloseEncounters = closeEncountersValue(partial.ltmCloseEncounters, settings.ltmCloseEncounters);
+      if (typeof partial.challengesAllUnlocked === "boolean") settings.challengesAllUnlocked = partial.challengesAllUnlocked;
+      settings.challengeUnlock = challengeUnlockValue(partial.challengeUnlock, settings.challengeUnlock ?? {});
+      settings.eventChallengeUnlock = eventChallengeUnlockValue(partial.eventChallengeUnlock, settings.eventChallengeUnlock ?? {});
+      if (typeof partial.fortnitemaresReplacesDefaults === "boolean") settings.fortnitemaresReplacesDefaults = partial.fortnitemaresReplacesDefaults;
+      if (typeof partial.fortnitemaresOutage === "boolean") settings.fortnitemaresOutage = partial.fortnitemaresOutage;
+      if (typeof partial.lockEventPlaylists === "boolean") settings.lockEventPlaylists = partial.lockEventPlaylists;
+      if (typeof partial.completeBrokenChallenges === "boolean") settings.completeBrokenChallenges = partial.completeBrokenChallenges;
+      if (typeof partial.regionFallback === "boolean") settings.regionFallback = partial.regionFallback;
+      if (typeof partial.vbuckPacks === "boolean") settings.vbuckPacks = partial.vbuckPacks;
+      if (typeof partial.vivoxVoice === "boolean") settings.vivoxVoice = partial.vivoxVoice;
+      if (typeof partial.gifting === "boolean") settings.gifting = partial.gifting;
+      if (typeof partial.giftingBattlePass === "boolean") settings.giftingBattlePass = partial.giftingBattlePass;
+      if (typeof partial.giftingOriginalDates === "boolean") settings.giftingOriginalDates = partial.giftingOriginalDates;
+      if (giftingFriendDaysValue(partial.giftingFriendDays) !== undefined) settings.giftingFriendDays = giftingFriendDaysValue(partial.giftingFriendDays);
+      if (partial.purchaseMode === "free" || partial.purchaseMode === "code") settings.purchaseMode = partial.purchaseMode;
+      if (typeof partial.twitchPrimePack === "boolean") settings.twitchPrimePack = partial.twitchPrimePack;
+      settings.chapterTwoIntro = apolloIntroModeValue(partial.chapterTwoIntro) ?? settings.chapterTwoIntro ?? defaultApolloIntro;
+      if (partial.superchargedXp !== undefined) settings.superchargedXp = superchargedXpValue(partial.superchargedXp, settings.superchargedXp);
+      if (typeof partial.creativeEarlyAccess === "boolean") settings.creativeEarlyAccess = partial.creativeEarlyAccess;
+      if (typeof partial.matchStartCountdown === "boolean") settings.matchStartCountdown = partial.matchStartCountdown;
+      settings.matchStartBufferSeconds = matchStartBufferValue(partial.matchStartBufferSeconds) ?? settings.matchStartBufferSeconds;
+      settings.serverRegions = regionList(partial.serverRegions ?? partial.serverRegion) ?? settings.serverRegions;
+      if (partial.matchmakingModes && typeof partial.matchmakingModes === "object") {
+        settings.matchmakingModes = sanitizeMatchmakingModes(partial.matchmakingModes, settings.matchmakingModes);
+      }
+      if (partial.arenaScoring !== undefined) settings.arenaScoring = arenaScoringValue(partial.arenaScoring, settings.arenaScoring);
+      if (partial.arenaDivisionHype !== undefined) settings.arenaDivisionHype = arenaDivisionHypeValue(partial.arenaDivisionHype, settings.arenaDivisionHype);
+      if (partial.serverLimits && typeof partial.serverLimits === "object") {
+        settings.serverLimits = sanitizeServerLimits(partial.serverLimits, settings.serverLimits);
+      }
+      settings.allowedHostingIps = hostingIps(partial.allowedHostingIps) ?? settings.allowedHostingIps;
+      settings.regionHostingIps = regionHostingIps(partial.regionHostingIps) ?? settings.regionHostingIps;
+      settings.regionPingServers = regionPingServers(partial.regionPingServers) ?? settings.regionPingServers;
+      settings.customMatchServers = customMatchServers(partial.customMatchServers) ?? settings.customMatchServers;
+      if (typeof partial.customMatchFallback === "boolean") settings.customMatchFallback = partial.customMatchFallback;
+      settings.serverGameModes = serverModeRules(partial.serverGameModes) ?? settings.serverGameModes;
+      if (typeof partial.customMatchNoRewards === "boolean") settings.customMatchNoRewards = partial.customMatchNoRewards;
+      const builds = allowedBuildList(partial.allowedBuilds);
+      if (partial.allowedBuilds !== undefined && builds !== undefined) settings.allowedBuilds = builds;
+      if (partial.battleRoyaleNews && typeof partial.battleRoyaleNews === "object") {
+        settings.battleRoyaleNews = {
+          title: String(partial.battleRoyaleNews.title ?? ""),
+          body: String(partial.battleRoyaleNews.body ?? ""),
+          image: String(partial.battleRoyaleNews.image ?? "")
+        };
+      } else if (partial.battleRoyaleNews === null) {
+        delete settings.battleRoyaleNews;
+      }
+      if (partial.playlistImages === null) {
+        delete settings.playlistImages;
+      } else if (partial.playlistImages !== undefined) {
+        const images = playlistImageMap(partial.playlistImages);
+        if (images) settings.playlistImages = images;
+        else delete settings.playlistImages;
+      }
+      if (partial.creativeFeatures !== undefined) {
+        const features = creativeFeatureList(partial.creativeFeatures);
+        if (features) settings.creativeFeatures = features;
+        else delete settings.creativeFeatures;
+      }
+      if (partial.creativeLtmIslands !== undefined) {
+        const islands = creativeLtmIslandMap(partial.creativeLtmIslands);
+        if (islands) settings.creativeLtmIslands = islands;
+        else delete settings.creativeLtmIslands;
+      }
+      if (partial.creativeFeaturedHub !== undefined) {
+        const hub = creativeHubCode(partial.creativeFeaturedHub);
+        if (hub) settings.creativeFeaturedHub = hub;
+        else delete settings.creativeFeaturedHub;
+      }
+      if (partial.lobbyNotice && typeof partial.lobbyNotice === "object") {
+        settings.lobbyNotice = {
+          enabled: partial.lobbyNotice.enabled === true,
+          title: String(partial.lobbyNotice.title ?? ""),
+          body: String(partial.lobbyNotice.body ?? "")
+        };
+      } else if (partial.lobbyNotice === null) {
+        delete settings.lobbyNotice;
+      }
+      if (partial.loginMessage && typeof partial.loginMessage === "object") {
+        settings.loginMessage = {
+          title: String(partial.loginMessage.title ?? ""),
+          body: String(partial.loginMessage.body ?? "")
+        };
+      } else if (partial.loginMessage === null) {
+        delete settings.loginMessage;
+      }
+      if (partial.subgameSelect && typeof partial.subgameSelect === "object") {
+        const currentSub = settings.subgameSelect ?? {};
+        const stw = partial.subgameSelect.saveTheWorld !== undefined
+          ? (partial.subgameSelect.saveTheWorld && typeof partial.subgameSelect.saveTheWorld === "object" ? {
+            title: String(partial.subgameSelect.saveTheWorld.title ?? ""),
+            body: String(partial.subgameSelect.saveTheWorld.body ?? "")
+          } : undefined)
+          : currentSub.saveTheWorld;
+        const br = partial.subgameSelect.battleRoyale !== undefined
+          ? (partial.subgameSelect.battleRoyale && typeof partial.subgameSelect.battleRoyale === "object" ? {
+            title: String(partial.subgameSelect.battleRoyale.title ?? ""),
+            body: String(partial.subgameSelect.battleRoyale.body ?? "")
+          } : undefined)
+          : currentSub.battleRoyale;
+        if (stw || br) {
+          settings.subgameSelect = { saveTheWorld: stw, battleRoyale: br };
+        } else {
+          delete settings.subgameSelect;
+        }
+      } else if (partial.subgameSelect === null) {
+        delete settings.subgameSelect;
+      }
+      if (partial.itemShop && typeof partial.itemShop === "object") {
+        const currentShop = settings.itemShop ?? { mode: "fnbr", rotationHour: 0, weeklyDurationDays: 7 };
+        const mode = ["fnbr", "random", "custom"].includes(partial.itemShop.mode) ? partial.itemShop.mode : currentShop.mode;
+        const rotationHour = partial.itemShop.rotationHour !== undefined
+          ? (Number.isInteger(Number(partial.itemShop.rotationHour)) && Number(partial.itemShop.rotationHour) >= 0 && Number(partial.itemShop.rotationHour) <= 23 ? Number(partial.itemShop.rotationHour) : 0)
+          : (currentShop.rotationHour ?? 0);
+        const weeklyDurationDays = partial.itemShop.weeklyDurationDays !== undefined
+          ? (Number.isInteger(Number(partial.itemShop.weeklyDurationDays)) && Number(partial.itemShop.weeklyDurationDays) >= 1 && Number(partial.itemShop.weeklyDurationDays) <= 30 ? Number(partial.itemShop.weeklyDurationDays) : 7)
+          : (currentShop.weeklyDurationDays ?? 7);
+
+        settings.itemShop = {
+          mode,
+          rotationHour,
+          weeklyDurationDays,
+          custom: partial.itemShop.custom !== undefined ? (partial.itemShop.custom ? {
+            featured: Array.isArray(partial.itemShop.custom.featured) ? partial.itemShop.custom.featured : [],
+            daily: Array.isArray(partial.itemShop.custom.daily) ? partial.itemShop.custom.daily : []
+          } : undefined) : currentShop.custom,
+          random: partial.itemShop.random !== undefined ? (partial.itemShop.random ? {
+            seed: String(partial.itemShop.random.seed ?? "core_shop_seed_0"),
+            rerolledAt: partial.itemShop.random.rerolledAt ? String(partial.itemShop.random.rerolledAt) : new Date().toISOString()
+          } : undefined) : currentShop.random
+        };
+      } else if (partial.itemShop === null) {
+        delete settings.itemShop;
+      }
+      save();
+      return this.get();
+    },
+
+    // Adds one IP address to the Trusted Hosting IPs; anything else (or a full list) changes nothing.
+    addHostingIp(ip) {
+      const address = hostingIp(ip);
+      if (!address) return this.get();
+      settings.allowedHostingIps = hostingIps([...(settings.allowedHostingIps ?? defaults.allowedHostingIps), address]);
+      save();
+      return this.get();
+    },
+
+    removeHostingIp(ip) {
+      if (typeof ip !== "string") return this.get();
+      const address = hostingIp(ip) ?? ip.trim();
+      settings.allowedHostingIps = (settings.allowedHostingIps ?? defaults.allowedHostingIps).filter((item) => item !== address);
+      save();
+      return this.get();
+    },
+
+    // Keeps the day a season's replay started (store/itemshop.js seasonStart), touching nothing else in events.
+    recordSeasonStart(season, date) {
+      const events = settings.events ?? JSON.parse(JSON.stringify(defaults.events));
+      settings.events = { ...events, seasonStarts: sanitizeEvents({ seasonStarts: { [season]: date } }, events).seasonStarts };
+      save();
+    }
+  };
+}

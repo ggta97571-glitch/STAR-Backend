@@ -1,0 +1,370 @@
+import { payPlayerOnSession } from "../../tournaments/payouts.js";
+import { arenaMatchPoints, arenaModeOf, arenaSeasonOf } from "../../tournaments/arena.js";
+import { isShowdownPlaylist, tournamentsCompleteMessage } from "../../tournaments/showdown.js";
+import express from "express";
+import { requireAuth } from "../../accounts/auth.js";
+import { isDedicatedServerToken } from "../../accounts/clients.js";
+import { currentBuild, inBuild } from "../../builds/context.js";
+import { buildVersions } from "../../builds/detect.js";
+import { log } from "../../log.js";
+import { takesDefaultsPlace } from "../../events/ltms.js";
+import { customKeyOf, rewardlessMatch, sessionMembers } from "../../matchmaking/sessions.js";
+import { teamsOfPlaylist } from "../../matchmaking/service.js";
+import { athenaSeason, seasonLevels } from "../../gamedata/athena.js";
+import { addSeasonXp, awardVictory, matchXp, matchXpAwards, punchMedals, takeOutTodaysOnceADayAccolades, recordMatchProgress, rewardSources, superchargedXpOf, superchargeXp,
+  umbrellaTypeOf } from "../../profiles/athena.js";
+import { lootEntry } from "../../profiles/items.js";
+import { boostedMatchXp, inProfileSeason, namesAthenaBuild, profileSeason, seasonNumber, takeUpSeason } from "../../profiles/seasons.js";
+import { grant } from "../../profiles/progress.js";
+import { openSession } from "../../profiles/session.js";
+import { rewardModes } from "../../settings/store.js";
+import { isMainPlaylist } from "../../stats/store.js";
+import { notifyProfiles } from "../mcp/profile.js";
+import { currentBattlePassConfig } from "../../battlepass/season1.js";
+
+// What a Battle Royale gameserver (1.7.2) tells the backend about its match's players, which Battle Royale's stats are
+// made from (src/stats/store.js, the stats screen: services/fortnite/stats.js).
+// - winners: POST {playlistId, accountIds} when the match is assigned, answered {playlistId, winners: [...]}
+//   (OnQueryAthenaWinnersComplete 0x722560, serializer 0x732ED0: "Invalid response" without it). A winner is
+//   {accountId, umbrellaType} (0x732DF0), which the game mode keeps per account (0x3F42F0, PostLogin 0x3F8760) and
+//   turns into the player's glider, AFortPlayerControllerAthena::GliderType (EFortGliderType): "umbrella" Umbrella
+//   (with AFortPlayerStateAthena::bHasWonAGame), "founder_umbrella" FounderUmbrella, "founder_glider" FounderGlider,
+//   anything else or no entry the StockGlider. 1.7.2 has no glider items; this answer is the only thing that picks one.
+//   Season 1's Victory Umbrella (Core #97): every player with a win in solo, duo or squad gets "umbrella", from the match
+//   after it (the question is asked once, at assignment). An account that owns Save the World (a founder,
+//   profiles/founders.js) gets "founder_umbrella" for a win instead and "founder_glider" without one (Core-Backend #84,
+//   profiles/athena.js umbrellaTypeOf); anyone else without a win isn't listed.
+// - recordwin: POST {playlistId, accountIds}, the winners at the end of the match (OnRecordWinnerComplete, 0x3F4950,
+//   request 0x72E130): a win (br_placetop1) each.
+// - recordresults: Core's (CoreV2's server; the 1.7.2 server reports nothing else), POST {playlistId, results:
+//   [{accountId, place, kills, botKills, secondsAlive, playersOutlived?, side, accoladeXp?, accolades?}], countWins, matchId}, when a team is out of the match or has won: its
+//   players' match, place, kills and time alive. 1.8 has neither winners nor recordwin (Core-Backend #81: no
+//   "battleroyale/recordwin" in its exe), so CoreV2 sends countWins: true from a build without it and a place 1 there
+//   is the win too; without countWins (1.7.2, or a CoreV2 from before) recordwin counts it, so a win isn't counted
+//   twice. Each result's score (br_score, the lobby leaderboards' Score tab, Core-Backend #128) is the result's own
+//   score when the server sends one, else what the match is worth in season XP (profiles/athena.js matchXp), as
+//   CoreV2 reports none. A player with a Battle Royale profile (1.8's athena) also gets the match's season XP and its placement and
+//   elimination challenge progress (profiles/athena.js), which reach their client as profile notifications, and for a
+//   win (place 1) in solo, duo or squad the victory umbrellas it lacks in the locker (Core-Backend #77, #84, #157): The
+//   Umbrella in any season, the match's season's own umbrella (Season 2's Snowflake), and a founder's Founder's Umbrella.
+//   1.8's umbrella is a glider item. It is answered {results: [{accountId, levelsGained, bookLevelsGained,
+//   totalSeasonXpGained, totalBookXpGained, prePenaltySeasonXpGained, xpMultipliers, rewards, profileRevision}]}, what each player with an athena profile was given
+//   (rewardResult), which CoreV2 shows on their end-of-match screen (CoreV2 #192). profileRevision is the athena profile's
+//   revision once the report is saved, what MCP's EndBattleRoyaleGame answered with: 11.00's server gives it to the XP
+//   component's OnMatchResultsReported (HasBRMatchReportCompletedProfileVer), without which the end-of-match screen's
+//   Ready Up button stays hidden (UAthenaMatchXPScreenWidget::IsMatchMakingButtonEnabled).
+//   With battleRoyaleVbucks on (Core-Backend #100, #124, the admin panel's Settings), each result in solo, duos,
+//   squads or 1.10's 50v50 also pays V-Bucks, from that mode's battleRoyaleRewards: perKill a kill, perWin for a place 1
+//   (a team's every player, as CoreV2 places them all), and the best of its placement tiers the place is within (top
+//   25 = 100 and top 10 = 250 pay 250 for a 5th place, not 350), all three added up. Only those modes pay: a limited-time
+//   playlist, Playground, a tournament or a custom match earns nothing from them (#124), whatever its teams. A 50v50 result counts
+//   toward its event challenge (profiles/athena.js), not the victory umbrellas.
+//   They go to profile0, the balance the game shows, as Currency:mtxgiveaway, the way the admin panel's and the llamas'
+//   V-Bucks do. A result pays once per match: the report's matchId (CoreV2's, one id for the whole match) is kept in the player's profile0 with the V-Bucks it paid
+//   (coreBattleRoyaleRewards, Core's, never sent to the client), so a report sent again pays nothing; a report without
+//   one pays nothing either, as there is no telling it from a replay.
+// The gameserver's own login records the players on a session it hosts, the DedicatedServer client (CoreV2) anyone's;
+// other players are skipped, so a player's own token can't award itself wins. recordwin answers 204 whatever it kept.
+
+// From 11.00 (Chapter 2) a result also has the match's XP events, as Epic's server sent them in EndBattleRoyaleGame
+// (TotalXPAccum and Medals): accoladeXp, the XP its accolades gave in the match (the XP component's TotalXpEarned), and
+// accolades, [{templateId, count, medal, oncePerDay?, xp?}] (PlayerAccolades; medal for EFortAccoladeType::Medal; oncePerDay
+// and the accolade's xp for bOnlyAllowOncePerDay, which a second match the same day doesn't give). That XP is the match's
+// season XP in place of Core's placement, kills and time formula (Chapter 2 has no other match XP), and its medals punch
+// the daily punch card (profiles/athena.js punchMedals), whose XP is added on top. The end-of-match screen lists them as
+// MatchXP and Medals. Older builds send neither and keep the formula.
+
+// How long a paid match is remembered. CoreV2 reports a player once a match, when their team is out or has won; a
+// replay of a report weeks later isn't something a gameserver does.
+const rewardedMatchMs = 30 * 24 * 60 * 60 * 1000;
+const matchIdPattern = /^[A-Za-z0-9_-]{1,64}$/;
+
+// The kills a result's challenges count: the player bots among them (CoreV2 #233's botKills) are left out when the admin
+// panel's "bot eliminations count for quests" is off (settings.bots.eliminationsCountForQuests); stats, XP and V-Bucks
+// keep every kill.
+// 8.50's Endgame: the player's side as CoreV2 reports it ("hero", "villain"), for the win challenges of each side.
+export const sideOf = (result) => (result?.side === "hero" || result?.side === "villain" ? result.side : null);
+
+export function questKillsOf(settings, kills, botKills) {
+  if (settings?.bots?.eliminationsCountForQuests !== false) return kills;
+  const bots = Number.isInteger(botKills) && botKills > 0 ? Math.min(botKills, kills) : 0;
+  return kills - bots;
+}
+
+// The reward mode a playlist pays as: only the card's own modes, by their playlists (settings/store.js rewardModes: the main
+// modes Playlist_DefaultSolo, Playlist_DefaultDuo and Playlist_DefaultSquad, ids 2, 10 and 9 on every build, and 1.10's
+// 50v50's own column), null for any other: a limited-time mode, Playground, a tournament (Core-Backend #124).
+export function rewardModeOf(playlistId) {
+  const id = Number(playlistId);
+  return Object.keys(rewardModes).find((name) => rewardModes[name] === id) ?? null;
+}
+
+// What a result earns in its playlist's mode (settings.battleRoyaleRewards): its kills, its win and its best placement
+// tier; nothing in a playlist that pays as none of the modes.
+export function matchVbucks(rewards, playlistId, { place, kills }) {
+  const mode = rewardModeOf(playlistId);
+  const amounts = mode && rewards?.[mode];
+  if (!amounts) return 0;
+  const placement = Math.max(0, ...(amounts.placements ?? []).filter(({ top }) => place <= top).map(({ vbucks }) => vbucks));
+  return kills * (amounts.perKill ?? 0) + (place === 1 ? amounts.perWin ?? 0 : 0) + placement;
+}
+
+// The V-Bucks a result pays (settings, battleRoyaleVbucks), granted into the session's profile0: 0 when off, when it
+// earns nothing, without a match id, or when this match already paid the player.
+function payMatchVbucks(session, settings, matchId, playlistId, result, now = new Date()) {
+  if (settings.battleRoyaleVbucks !== true) return 0;
+  const amount = matchVbucks(settings.battleRoyaleRewards, playlistId, result);
+  if (amount <= 0) return 0;
+  if (!matchId) {
+    log("Battle Royale", `No V-Bucks for ${session.accountId}: the result has no matchId, so a replay of it couldn't be told apart`);
+    return 0;
+  }
+  const account = session.profile("profile0").profile;
+  const paid = Object.fromEntries(Object.entries(account.coreBattleRoyaleRewards ?? {})
+    .filter(([, { at }]) => now.getTime() - Date.parse(at) < rewardedMatchMs));
+  if (Object.hasOwn(paid, matchId)) {
+    log("Battle Royale", `No V-Bucks for ${session.accountId}: match ${matchId} already paid them ${paid[matchId].vbucks}`);
+    return 0;
+  }
+  grant(session, "Currency:mtxgiveaway", amount);
+  // Saved with the V-Bucks, in the same profile write.
+  account.coreBattleRoyaleRewards = { ...paid, [matchId]: { vbucks: amount, at: now.toISOString() } };
+  return amount;
+}
+
+// A player's season progress, as totals: the season XP and Battle Stars over the levels and tiers reached.
+const xpTotalOf = (levels, level, xp) => (levels?.find((entry) => entry.level === level)?.xpTotal ?? 0) + (xp ?? 0);
+function progressOf(session) {
+  const { attributes } = session.profile("athena").profile.stats;
+  const level = attributes.level ?? 1;
+  const tier = attributes.book_level ?? 1;
+  return { level, tier, xp: xpTotalOf(seasonLevels(), level, attributes.xp), stars: xpTotalOf(athenaSeason()?.bookLevels, tier, attributes.book_xp) };
+}
+
+// What the match gave the player, in the form of the rewards Epic's MCP answered EndBattleRoyaleGame with
+// (FAthenaRewardResult, 1.11 on): the levels and tiers gained, the season XP and Battle Stars, the Battle Pass's match XP
+// boost (an FAthenaMatchXpMultiplierGroup of EAthenaMatchXpMultiplierSource 1, "Battle Pass Bonus", its percent) and the
+// XP by what earned it (FAthenaAwardGroup: rewardSource, score and seasonXp). A victory's newly granted umbrella (Core-Backend
+// #373) is a FirstWin group whose FMcpLootEntry items give the end-of-match screen the item to show, as Epic's answer did:
+// the client's own first-win screen has no profile change to read in Battle Royale (it isn't subscribed to its profile's
+// STOMP topic). CoreV2's server sends it to the player's end-of-match screen (ClientSendEndBattleRoyaleMatchForPlayer), whose
+// XP bar plays the groups, then the boost, from the level the client's athena profile had
+// (UAthenaPlayerMatchReport::InitialLevelInfo), and writes the totals.
+// From 3.2 the result also holds PrePenaltySeasonXpGained, the season XP before the anti-addiction penalty, and the
+// screen's boosts share it, not TotalSeasonXpGained: GetXpRewards (4.1 0xA95DB0) writes a positive boost's line as
+// its percent's part of PrePenaltySeasonXpGained less the groups' Scores, the penalty's as its part of
+// PrePenaltySeasonXpGained less TotalSeasonXpGained. Without it the Battle Pass Bonus read "+-1,190", minus the Total
+// Score (CoreV2 #286). No penalty is taken here, so it is the season XP gained.
+// The award groups are 1.11's on: its FAthenaAwardGroup is the first with a Score, and the first build with
+// GetLootRewards to show a group's items. 1.10's group is RewardSource and Items only, which its
+// UAthenaPlayerMatchReport::GetXpRewards (1.10 0x480CA0) reads for an "AccountResource:athenaseasonalxp" loot entry alone,
+// whose Quantity is that source's XP line; a group without one is passed over. So a build before 1.11 is answered no
+// groups, as before Core-Backend #373: neither the XP groups nor the umbrellas' FirstWin group are anything it shows.
+const firstAwardGroupsBuild = 3807424;
+const selfMultiplierSource = 1;
+function rewardResult(session, accountId, before, awards, seasonXp, items = []) {
+  const after = progressOf(session);
+  const boost = athenaSeason() ? session.profile("athena").profile.stats.attributes.season_match_boost ?? 0 : 0;
+  const groups = Number(currentBuild()) >= firstAwardGroupsBuild;
+  const rewards = groups ? awards.map(({ rewardSource, xp }) => ({ rewardSource, score: xp, seasonXp: xp, bookXp: 0 })) : [];
+  // FirstWin is the build's own number for it: 6 before 5.0, 8 from 5.0 (profiles/athena.js rewardSources).
+  if (groups && items.length) rewards.unshift({ rewardSource: rewardSources().FirstWin, score: 0, seasonXp: 0, bookXp: 0, items: items.map(lootEntry) });
+  return {
+    accountId,
+    levelsGained: Math.max(0, after.level - before.level),
+    bookLevelsGained: Math.max(0, after.tier - before.tier),
+    totalSeasonXpGained: seasonXp,
+    totalBookXpGained: Math.max(0, after.stars - before.stars),
+    prePenaltySeasonXpGained: seasonXp,
+    xpMultipliers: boost > 0 ? [{ source: selfMultiplierSource, amount: boost }] : [],
+    rewards
+  };
+}
+
+// rewardResult's form for a match that gave nothing (a custom match, #186).
+const nothingGained = (accountId) => ({ accountId, levelsGained: 0, bookLevelsGained: 0, totalSeasonXpGained: 0, totalBookXpGained: 0,
+  prePenaltySeasonXpGained: 0, xpMultipliers: [], rewards: [] });
+
+export function battleRoyaleRoutes(context) {
+  const { tokens, accounts, sessions, stats, profiles } = context;
+  const router = express.Router();
+  const auth = requireAuth(tokens);
+
+  const playlistOf = (body) => Number(body?.playlistId ?? 0);
+  function recordable(req, accountId) {
+    if (typeof accountId !== "string" || !accounts.get(accountId)) return false;
+    return isDedicatedServerToken(req.session)
+      || sessions.hostedBy(req.session.accountId).some((session) => sessionMembers(session).includes(accountId));
+  }
+
+  router.post("/fortnite/api/game/v2/battleroyale/winners", auth, (req, res) => {
+    const accountIds = Array.isArray(req.body?.accountIds) ? req.body.accountIds : [];
+    const winners = accountIds.filter((accountId) => typeof accountId === "string" && accounts.get(accountId))
+      .map((accountId) => ({ accountId, umbrellaType: umbrellaTypeOf(accountId, stats.hasWon(accountId), profiles.settings) }))
+      .filter(({ umbrellaType }) => umbrellaType);
+    log("Battle Royale", `Gliders for ${winners.map(({ accountId, umbrellaType }) => `${accountId} (${umbrellaType})`).join(", ") || "nobody"} of ${accountIds.length} players`);
+    res.json({ playlistId: playlistOf(req.body), winners });
+  });
+
+  router.post("/fortnite/api/game/v2/battleroyale/recordwin", auth, (req, res) => {
+    const playlistId = playlistOf(req.body);
+    const accountIds = Array.isArray(req.body?.accountIds) ? req.body.accountIds : [];
+    const winners = Number.isInteger(playlistId) && playlistId > 0 ? accountIds.filter((accountId) => recordable(req, accountId)) : [];
+    // A 1.7.2 win also unlocks 1.8's umbrellas, the next time the player's athena profile loads (profiles/athena.js).
+    for (const accountId of winners) stats.recordWin(accountId, playlistId, new Date(), seasonNumber());
+    log("Battle Royale", `Win recorded in playlist ${playlistId} for ${winners.join(", ") || "nobody"}`
+      + (winners.length < accountIds.length ? ` (${accountIds.length - winners.length} not on a session of this server)` : ""));
+    res.status(204).end();
+  });
+
+  const count = (value, max) => (Number.isInteger(value) && value >= 0 ? Math.min(value, max) : null);
+  // The build of the match a player's result comes from: the one their session's gameserver named when it made the
+  // session (its own client's requests name it, matchmaking/sessions.js), the latest such session's. CoreV2's report names
+  // none (User-Agent "Core V2"), so its results are read with that build's game data, the quests the player holds there
+  // among them (1.10's 50v50 challenge, events/fiftyfifty.js, is in 1.10's data only); a report that names its build, or
+  // a player on no session, keeps the request's.
+  const matchBuild = (accountId) => (Object.hasOwn(buildVersions, currentBuild()) ? undefined : sessions.list()
+    .filter((session) => buildVersions[session.hostBuild] && sessionMembers(session).includes(accountId))
+    .sort((a, b) => Date.parse(b.lastUpdated) - Date.parse(a.lastUpdated))[0]?.hostBuild);
+  // The season of the match a player's result comes from, for its leaderboards (Core-Backend #151): its build's (1.11's
+  // Season 2, 1.8 to 1.10's Season 1), else the request's when it names a Battle Royale build, else the season the
+  // player's profile is in, as the result's progress is read (profiles/seasons.js).
+  const matchSeason = (session, build) => {
+    if (build) return inBuild(build, seasonNumber);
+    if (namesAthenaBuild() || !session.hasProfile("athena")) return seasonNumber();
+    return profileSeason(session.profile("athena").profile);
+  };
+  // The player's friends in their squad, for 2.2's "Play matches with a friend" (profiles/athena.js): the report names no
+  // teams, but a team's players share its place (CoreV2 gives those who left before it was out the team's), so in a
+  // playlist of teams, the others of the report with the player's place are their squad (🟡).
+  const soloPlaylist = 2;
+  const squadFriendsOf = (playlistId, results, accountId, place) => {
+    if (playlistId === soloPlaylist || !context.friends) return 0;
+    const friends = new Set(context.friends.accepted(accountId));
+    return results.filter((other) => other?.accountId !== accountId && other?.place === place && friends.has(other.accountId)).length;
+  };
+  router.post("/fortnite/api/game/v2/battleroyale/recordresults", auth, (req, res) => {
+    const playlistId = playlistOf(req.body);
+    const results = Array.isArray(req.body?.results) && Number.isInteger(playlistId) && playlistId > 0 ? req.body.results : [];
+    const countWins = req.body?.countWins === true;
+    const matchId = typeof req.body?.matchId === "string" && matchIdPattern.test(req.body.matchId) ? req.body.matchId : null;
+    const rewards = context.settings?.get?.() ?? {};
+    const answered = [];
+    for (const result of results) {
+      const place = count(result?.place, 1000);
+      const kills = count(result?.kills, 1000);
+      const secondsAlive = count(result?.secondsAlive, 24 * 60 * 60);
+      const playersOutlived = count(result?.playersOutlived, 0x7fffffff);
+      const questKills = kills === null ? null : questKillsOf(rewards, kills, result?.botKills);
+      if (!place || kills === null || secondsAlive === null || !recordable(req, result.accountId)) {
+        log("Battle Royale", `Result skipped: ${JSON.stringify(result)}`);
+        continue;
+      }
+      const win = countWins && place === 1;
+      const bpMultiplier = currentBattlePassConfig()?.xpMultiplier ?? 1.0;
+      const accoladeXp = count(result.accoladeXp, 10000000);
+      const accolades = accoladeXp === null || !Array.isArray(result.accolades) ? [] : result.accolades.slice(0, 500);
+      const matchEarnedXp = Math.floor((accoladeXp ?? matchXp(playlistId, { place, kills, secondsAlive })) * bpMultiplier);
+      const score = count(result.score, 1000000) ?? matchEarnedXp;
+      const session = openSession(profiles, result.accountId);
+      const build = matchBuild(result.accountId);
+      const season = matchSeason(session, build);
+      log("Battle Royale", `${result.accountId} placed ${place} in playlist ${playlistId} with ${kills} kills, ${secondsAlive} s alive,`
+        + ` score ${score}` + (win ? " (a win)" : "") + ` in Season ${season}`);
+      // A tournament event's points (Core-Backend #263, tournaments/store.js): Solo Showdown's placement (and, by the
+      // event's rules, elimination) points. 6.10's in-game tournaments (tournaments/showdown.js) score a team: the report
+      // names no teams, but a team's players share its place (as squadFriendsOf above reads it), so on a Showdown playlist
+      // the players of the report with this place are the team, its eliminations theirs together, and each is told with
+      // the XMPP message their client asks its window's history on (com.epicgames.tournaments.complete; 🟡 Epic's came
+      // from the player's own client after the server's ClientNotifyTournamentStatsFinal: that a service message is
+      // taken the same way isn't seen in a running client).
+      const showdown = isShowdownPlaylist(playlistId);
+      const team = showdown ? results.filter((other) => other?.place === result.place && typeof other?.accountId === "string" && accounts.get(other.accountId)) : [];
+      const teamKills = showdown ? team.reduce((total, other) => total + (count(other.kills, 1000) ?? 0), 0) : kills;
+      // A team lasted until its last player was out.
+      const teamSeconds = showdown ? Math.max(secondsAlive, ...team.map((other) => count(other.secondsAlive, 24 * 60 * 60) ?? 0)) : secondsAlive;
+      for (const { eventId, points } of context.tournaments?.recordResult(result.accountId, playlistId,
+        { place, kills: teamKills, secondsAlive: teamSeconds, matchId, team: team.map((other) => other.accountId),
+          build: build ?? (Object.hasOwn(buildVersions, currentBuild()) ? currentBuild() : null) }) ?? []) {
+        log("Battle Royale", `${result.accountId} scored ${points} points in tournament event ${eventId}`);
+        if (showdown) context.xmpp?.notify(result.accountId, tournamentsCompleteMessage, {});
+        // The event's points prizes the player now reaches (#361, tournaments/payouts.js), once each, saved with the match.
+        const event = context.tournaments.get(eventId);
+        if (event) payPlayerOnSession(context.tournaments, event, session);
+      }
+      // Seasons 8's, 9's and X's Arena (Core-Backend #420, #442, #462, tournaments/arena.js): the match's Hype, by the division the
+      // player held in the build's season, for the team's place and eliminations together (the team as above: the report's
+      // players of this place).
+      const arenaBuild = build ?? (Object.hasOwn(buildVersions, currentBuild()) ? currentBuild() : null);
+      const arenaMode = context.arena ? arenaModeOf(playlistId, arenaBuild) : null;
+      if (arenaMode) {
+        const mates = results.filter((other) => other?.place === result.place && typeof other?.accountId === "string");
+        const teamKills = mates.reduce((total, other) => total + (count(other.kills, 1000) ?? 0), 0);
+        const arenaSeason = arenaSeasonOf(arenaBuild);
+        const { division } = context.arena.get(result.accountId, arenaSeason);
+        const hype = arenaMatchPoints(arenaMode, division, { place, teamKills }, undefined, arenaSeason);
+        const record = context.arena.record(result.accountId, { matchId, points: hype }, arenaSeason);
+        if (record) log("Battle Royale", `${result.accountId} earned ${hype} Hype in Season ${arenaSeason}'s Arena ${arenaMode} (division ${division + 1}): ${record.hype} Hype, division ${record.division + 1}`);
+      }
+      // A custom matchmaking key's match (Core-Backend #186) gives no V-Bucks, season XP or challenge progress while the
+      // admin panel's "Custom matches give no challenge progress or rewards" is on (its default), as Epic's custom matches
+      // gave none; its stats above still count. The player's end-of-match screen is answered with nothing gained.
+      if (rewardlessMatch(sessions, rewards, result.accountId)) {
+        log("Battle Royale", `${result.accountId}'s match was a custom match (key ${customKeyOf(sessions, result.accountId)}): no V-Bucks, XP or challenge progress`);
+        const answer = session.hasProfile("athena") ? nothingGained(result.accountId) : null;
+        // Its stats still count, as they did before the rewards.
+        stats.recordResult(result.accountId, playlistId, { place, kills, secondsAlive, playersOutlived, score, win, season });
+        session.commit();
+        if (answer) answered.push({ ...answer, profileRevision: session.revision("athena") });
+        continue;
+      }
+      const vbucks = payMatchVbucks(session, rewards, matchId, playlistId, { place, kills });
+      if (vbucks) log("Battle Royale", `${result.accountId} earned ${vbucks} V-Bucks in match ${matchId}`);
+      let answer = null;
+      const progress = () => {
+        // The match's XP and challenges count in its build's season, whichever lobby opened the profile last.
+        takeUpSeason(session);
+        const before = progressOf(session);
+        recordMatchProgress(session, playlistId, { place, kills: questKills, squadFriends: squadFriendsOf(playlistId, results, result.accountId, place),
+          side: sideOf(result), maxTeamSize: teamsOfPlaylist(playlistId, currentBuild())?.maxTeamSize ?? null });
+        const supercharged = superchargedXpOf(session);
+        // A once-a-day medal the account already has today (the First Match medal) gives nothing again.
+        const onceADay = takeOutTodaysOnceADayAccolades(session, accolades);
+        if (onceADay.xp) log("Battle Royale", `${result.accountId} already has today's once-a-day accolades: ${onceADay.xp} XP left out`);
+        const earnedXp = Math.max(matchEarnedXp - Math.floor(onceADay.xp * bpMultiplier), 0);
+        // 1.11's Battle Pass adds its match XP boost (profiles/seasons.js).
+        const punchCard = punchMedals(session, onceADay.accolades);
+        if (punchCard.punched.length) log("Battle Royale", `${result.accountId} punched ${punchCard.punched.join(", ")} on the daily punch card: ${punchCard.xp} XP, ${punchCard.restedXp} rested XP`);
+        // 11.00's Supercharged XP (profiles/athena.js superchargeXp) boosts the match's XP, then the medals', from what the
+        // match began with.
+        const [matchBonus, medalBonus] = superchargeXp(session, [earnedXp, punchCard.xp], supercharged);
+        if (matchBonus + medalBonus) log("Battle Royale", `${result.accountId} used ${matchBonus + medalBonus} Supercharged XP`);
+        const medalXp = punchCard.xp + medalBonus;
+        const seasonXp = boostedMatchXp(session, earnedXp) + matchBonus + medalXp;
+        addSeasonXp(session, seasonXp);
+        // The umbrellas a first win in the season gives, for the end-of-match screen to show as unlocked (#373); a playlist
+        // in a default's place (Fortnitemares, the Ice Storm: events/ltms.js takesDefaultsPlace, #464) gives them too.
+        const victory = place === 1 && (isMainPlaylist(playlistId) || takesDefaultsPlace(playlistId)) ? awardVictory(session) : [];
+        const sources = rewardSources();
+        const awards = accoladeXp === null ? matchXpAwards(playlistId, { place, kills, secondsAlive })
+          : [{ rewardSource: sources.MatchXP ?? sources.Medals, xp: seasonXp - medalXp }, { rewardSource: sources.Medals, xp: medalXp }].filter(({ xp }) => xp > 0);
+        answer = rewardResult(session, result.accountId, before, awards, seasonXp, victory);
+      };
+      if (session.hasProfile("athena")) {
+        if (build) inBuild(build, progress);
+        // A report naming no build is read in the season the player's profile is in (profiles/seasons.js).
+        else inProfileSeason(session.profile("athena").profile, progress);
+      }
+      // Saved after the profile's progress, so a win the profile is set up for the first time by this report doesn't
+      // reach it as an earlier won season: that would grant its umbrellas while the profile loads, before awardVictory
+      // can answer them as the end-of-match screen's FirstWin items (#373).
+      stats.recordResult(result.accountId, playlistId, { place, kills, secondsAlive, playersOutlived, score, win, season });
+      session.commit();
+      if (answer) answered.push({ ...answer, profileRevision: session.revision("athena") });
+      notifyProfiles(context, session);
+    }
+    res.json({ results: answered });
+  });
+
+  return router;
+}
