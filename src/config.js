@@ -8,7 +8,9 @@ const defaults = {
   // The UDP port the game's QoS region pings are answered on (matchmaking/qos.js, Core-Backend #123): Epic's, 22222. 0: none.
   qosPingPort: 22222,
   // Admin panel password (STAR feature): Empty means no password (default for development).
-  adminPassword: "Secret"
+  adminPassword: "Secret",
+  // STAR feature: Lock accounts to HWID for security (prevent account sharing)
+  hwidAccountLock: true
 };
 
 // Precedence: command line, then the config file, then the defaults. A launcher can pass everything on the command line.
@@ -27,7 +29,8 @@ export function loadConfig(argv = process.argv.slice(2)) {
       "public-address": { type: "string" },
       "qos-ping-port": { type: "string" },
       "vivox-sip-port": { type: "string" },
-      "admin-password": { type: "string" }
+      "admin-password": { type: "string" },
+      "hwid-lock": { type: "boolean" }
     }
   });
 
@@ -48,6 +51,7 @@ export function loadConfig(argv = process.argv.slice(2)) {
     throw new Error(`Invalid vivoxSipPort ${config.vivoxSipPort}`);
   }
   if (values["admin-password"] !== undefined) config.adminPassword = values["admin-password"];
+  if (values["hwid-lock"] !== undefined) config.hwidAccountLock = Boolean(values["hwid-lock"]);
 
   const fromCommandLine = [];
   if (values["remote-access"] && values["local-only"]) throw new Error("--remote-access and --local-only can't both be given");

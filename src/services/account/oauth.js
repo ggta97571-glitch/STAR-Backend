@@ -191,6 +191,18 @@ export function oauthRoutes({ accounts, bans, tokens, settings, resetTokens, exc
         failureTracker.clear(req);
         const loginBan = banOf(req, account);
         if (loginBan) return refuseBan(res, loginBan);
+
+        // STAR feature: HWID account locking
+        const hwidLockEnabled = config.hwidAccountLock ?? true;
+        if (hwidLockEnabled && account.hardware?.hash) {
+          const currentHwid = requestHardware(req);
+          if (currentHwid && currentHwid !== account.hardware.hash) {
+            log("Core", `Refused ${displayName}'s login from ${requestAddress(req)}: HWID mismatch (account locked to different machine)`);
+            return sendError(res, 403, "errors.com.epicgames.account.device_not_allowed",
+              "This account is locked to a different device. Please contact the server administrator if you need to move your account.");
+          }
+        }
+
         recordAccess(req, account);
         accounts.recordLogin(account, currentBuild());
         return res.json(tokens.issueUser(clientId, account, "password"));
