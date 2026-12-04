@@ -11,7 +11,6 @@ COPY gamedata ./gamedata
 
 # Accounts, profiles, tokens, logs, islands and settings live here; mount a volume to keep them.
 RUN mkdir /data && chown node:node /data
-VOLUME /data
 USER node
 
 # 5595 TCP: HTTP, HTTPS and XMPP. 22222/udp: the game's region pings. 5060 UDP and TCP: Vivox SIP.
