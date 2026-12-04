@@ -14,6 +14,7 @@ export async function createServer(config) {
   // A restore the admin panel staged (backup/service.js) goes in before any store reads the data folder.
   if (config.dataDir) await applyPendingRestore(config.dataDir);
   const context = createContext(config);
+  context.config = config; // STAR: Pass config to admin gate for password check
   context.backups?.start();
   const server = http.createServer(createApp(config, context));
   // Idle keep-alive connections stay open until the client closes them (Core-Backend #467). The game's libcurl (7.55)
