@@ -57,7 +57,8 @@ export function coreStatusRoutes(context = {}) {
     }
     next();
   }, (req, res) => {
-    const base = { name: "Core-Backend", version, serverRegions: launcherRegions(context.settings?.get?.().serverRegions ?? []) };
+    // STAR v1.1: report STAR-Backend name so launcher's "friend's backend" check works
+    const base = { name: "STAR-Backend", version, serverRegions: launcherRegions(context.settings?.get?.().serverRegions ?? []) };
     if (req.query.username !== undefined || req.query.auth !== undefined) {
       return res.json({
         ...base,

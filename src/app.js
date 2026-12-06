@@ -105,7 +105,8 @@ import { vivoxWebRoutes } from "./vivox/web.js";
 
 // What the HTTP routes and the XMPP service share.
 export function createContext(config) {
-  const tokens = createTokenStore(config.dataDir);
+  // STAR v1.1: Pass config to token store for configurable session timeout
+  const tokens = createTokenStore(config.dataDir, config);
   const accounts = createAccountStore(config.dataDir);
   // IP and hardware bans (Core-Backend #390); account bans stay on the accounts.
   const bans = createBanStore(config.dataDir);

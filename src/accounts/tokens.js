@@ -3,8 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { readJson, writeJson } from "../json-file.js";
 
-const accessLifetime = 8 * 60 * 60;
-const refreshLifetime = 24 * 60 * 60;
+// Default lifetimes (used when config is not provided or for compatibility)
+const defaultAccessLifetime = 8 * 60 * 60; // 8 hours
+const defaultRefreshLifetime = 24 * 60 * 60; // 24 hours
 
 function newToken() {
   return crypto.randomBytes(16).toString("hex");
@@ -12,10 +13,15 @@ function newToken() {
 
 // Tokens are saved so a running game stays logged in across a backend restart: the client checks its token every
 // minute and logs out if the check fails and its refresh token is refused.
-export function createTokenStore(dataDir) {
+export function createTokenStore(dataDir, config = {}) {
   const file = dataDir && path.join(dataDir, "tokens.json");
   const access = new Map();
   const refresh = new Map();
+
+  // STAR v1.1: Use configurable session timeout from config, defaulting to 8h access / 24h refresh for compatibility
+  // This is the weakest link in our code but works. Future v1.3: make per-role lifetimes (server, client, admin)
+  const accessLifetime = config.sessionTimeoutHours ? config.sessionTimeoutHours * 60 * 60 : defaultAccessLifetime;
+  const refreshLifetime = config.sessionTimeoutHours ? Math.max(config.sessionTimeoutHours * 60 * 60, defaultRefreshLifetime) : defaultRefreshLifetime;
 
   if (file && fs.existsSync(file)) {
     const saved = readJson(file);

@@ -10,7 +10,9 @@ const defaults = {
   // Admin panel password (STAR feature): Empty means no password (default for development).
   adminPassword: "Secret",
   // STAR feature: Lock accounts to HWID for security (prevent account sharing)
-  hwidAccountLock: true
+  hwidAccountLock: true,
+  // STAR v1.1: Session timeout in hours (0 = never expire). Default 30 days for security.
+  sessionTimeoutHours: 720
 };
 
 // Precedence: command line, then the config file, then the defaults. A launcher can pass everything on the command line.
