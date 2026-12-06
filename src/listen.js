@@ -30,10 +30,10 @@ export async function listen(server, network, port) {
       try {
         await listenOnce(server, bound, next);
         host = next;
-        log("Core", `Now listening on ${describeHost(host)}, port ${bound}`);
+        log("STAR", `Now listening on ${describeHost(host)}, port ${bound}`);
       } catch (error) {
-        log("Core", `Couldn't listen on ${describeHost(next)}, port ${bound} (${error.message}); staying on ${describeHost(host)}`);
-        await listenOnce(server, bound, host).catch((again) => log("Core", `Couldn't listen again: ${again.message}`));
+        log("STAR", `Couldn't listen on ${describeHost(next)}, port ${bound} (${error.message}); staying on ${describeHost(host)}`);
+        await listenOnce(server, bound, host).catch((again) => log("STAR", `Couldn't listen again: ${again.message}`));
       }
       network.listening = { host: host ?? "", port: bound };
     });

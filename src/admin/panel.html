@@ -6095,7 +6095,7 @@ Each starts active; quests the account already has are left as they are.`, {
       if (stick) box.scrollTop = box.scrollHeight;
     }
     async function showLogs() {
-      const categories = ["", "HTTP", "Core", "XMPP", "STOMP", "Matchmaking", "MCP", "World", "Items", "Replay"];
+      const categories = ["", "HTTP", "STAR", "XMPP", "STOMP", "Matchmaking", "MCP", "World", "Items", "Replay"];
       const filter = el("input", { class: "field", type: "search", placeholder: "Filter messages", value: state.logFilter, style: "flex:1 1 260px" });
       filter.addEventListener("input", () => { state.logFilter = filter.value; renderLogLines(); });
       const category = el("select", { class: "field", "aria-label": "Category" }, categories.map((c) => el("option", { value: c, text: c || "Every category", selected: state.logCategory === c })));
@@ -6206,7 +6206,7 @@ Each starts active; quests the account already has are left as they are.`, {
 
       // 1. Battle Royale Lobby News
       const brCustom = custom.battleRoyaleNews;
-      const brDefault = defaults.battleRoyaleNews || { title: "Battle Royale - {version}", body: "Welcome to Battle Royale on Core!" };
+      const brDefault = defaults.battleRoyaleNews || { title: "Battle Royale - {version}", body: "Welcome to Battle Royale on STAR!" };
       const isBrCustom = Boolean(brCustom && (brCustom.title || brCustom.body || brCustom.image));
 
       const brTitle = el("input", {
@@ -6305,7 +6305,7 @@ Each starts active; quests the account already has are left as they are.`, {
 
       // 2. Login Screen Message
       const loginCustom = custom.loginMessage;
-      const loginDefault = defaults.loginMessage || { title: "v{version}", body: "Welcome to Fortnite on Core!" };
+      const loginDefault = defaults.loginMessage || { title: "v{version}", body: "Welcome to Fortnite on STAR!" };
       const isLoginCustom = Boolean(loginCustom && (loginCustom.title || loginCustom.body));
 
       const loginTitle = el("input", {
@@ -11017,7 +11017,7 @@ Each starts active; quests the account already has are left as they are.`, {
                 el("h2", { text: "Storm Shield Structure Limit" }),
                 custom ? chip("Custom", "good") : chip("Game's 3000")));
           })(),
-          el("p", { class: "note", text: "How many builds and traps a Storm Shield holds before building is refused. Leave a box blank for the game's limit (3000); a Storm Shield's own limit wins over the one for all of them. A Storm Shield that is running picks up a change within 30 seconds, on a Core V2 gameserver." }),
+          el("p", { class: "note", text: "How many builds and traps a Storm Shield holds before building is refused. Leave a box blank for the game's limit (3000); a Storm Shield's own limit wins over the one for all of them. A Storm Shield that is running picks up a change within 30 seconds, on a STAR gameserver." }),
           (() => {
             const limitInput = (value, label, placeholder) => el("input", { class: "field num", type: "number", min: 1, max: 100000, value: value ?? "", placeholder, "aria-label": label });
             const all = limitInput(settings.structureLimit, "Structure limit for all Storm Shields", "3000");
@@ -11077,7 +11077,7 @@ Each starts active; quests the account already has are left as they are.`, {
                 el("div", { class: "actions" },
                   el("h2", { text: "Cheats" }),
                   mode === "everyone" ? chip("Every player", "warn") : mode === "admins" ? chip(`${allowedList.length} account${allowedList.length === 1 ? "" : "s"}`, "sky") : chip("Off"))),
-              el("p", { class: "note", text: "Who may use \"cheat\" commands on a Core V2 gameserver: the game's cheats and Core's own (corecheats, spawnactor, skin, disguise, and a command run on another player with /Name/). Anyone else is told cheats are off and nothing runs. A running gameserver picks up a change within 30 seconds." }),
+              el("p", { class: "note", text: "Who may use \"cheat\" commands on a STAR gameserver: the game's cheats and STAR's own (corecheats, spawnactor, skin, disguise, and a command run on another player with /Name/). Anyone else is told cheats are off and nothing runs. A running gameserver picks up a change within 30 seconds." }),
               el("div", { class: "actions", style: "margin-top:12px; align-items:center; gap:8px; flex-wrap:wrap;" },
                 el("span", { class: "muted", text: "Who may cheat" }), modeSelect),
               el("div", { class: "muted", style: "margin-top:12px;", text: mode === "admins" ? "Accounts allowed to cheat:" : "Accounts allowed when cheats are for the listed accounts:" }),

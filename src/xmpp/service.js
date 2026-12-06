@@ -114,7 +114,7 @@ export function createXmppService({ tokens, contactsOf = () => [], publicRooms =
     }
     if (xmlns === ns.discoInfo && type === "get") {
       return reply(connection, iq, xml("query", { xmlns: ns.discoInfo },
-        xml("identity", { category: "server", type: "im", name: "Core" }),
+        xml("identity", { category: "server", type: "im", name: "STAR" }),
         [ns.ping, ns.discoInfo, ns.vcard].map((feature) => xml("feature", { var: feature }))));
     }
     if (xmlns === ns.vcard && type === "get") return reply(connection, iq, xml("vCard", { xmlns: ns.vcard }));

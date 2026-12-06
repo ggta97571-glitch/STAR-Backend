@@ -1225,7 +1225,7 @@ export function adminRoutes(context) {
       // A permanent ban is saved as it always was, {reason, at}.
       accounts.setBan(account, { reason, at: new Date().toISOString(), ...(until ? { until } : {}) });
       kick(account);
-      log("Core", `Banned the account ${account.displayName}${length}${reason ? `: ${reason}` : ""} (admin panel)`);
+      log("STAR", `Banned the account ${account.displayName}${length}${reason ? `: ${reason}` : ""} (admin panel)`);
       return res.json(details(account));
     }
     if (!bans) return invalid(res, "This backend keeps no IP or hardware bans");
@@ -1241,7 +1241,7 @@ export function adminRoutes(context) {
       }
       const ban = bans.add({ type, value: checked.address, reason, until, accountId: account.id, displayName: account.displayName });
       kickBanned("ip", checked.address);
-      log("Core", `Banned the IP address ${checked.address} (${account.displayName}'s)${length}${reason ? `: ${reason}` : ""} (admin panel)`);
+      log("STAR", `Banned the IP address ${checked.address} (${account.displayName}'s)${length}${reason ? `: ${reason}` : ""} (admin panel)`);
       return res.json({ ...details(account), ban: banEntry(ban), warning: checked.warning ?? null });
     }
 
@@ -1251,7 +1251,7 @@ export function adminRoutes(context) {
     }
     const ban = bans.add({ type, value: hash, reason, until, accountId: account.id, displayName: account.displayName });
     kickBanned("hardware", hash);
-    log("Core", `Banned the PC ${account.displayName} last logged in from (hardware ${hash.slice(0, 12)}…)${length}${reason ? `: ${reason}` : ""} (admin panel)`);
+    log("STAR", `Banned the PC ${account.displayName} last logged in from (hardware ${hash.slice(0, 12)}…)${length}${reason ? `: ${reason}` : ""} (admin panel)`);
     res.json({ ...details(account), ban: banEntry(ban) });
   });
 
@@ -1273,12 +1273,12 @@ export function adminRoutes(context) {
       const account = accounts.get(id.slice("account:".length));
       if (!account?.banned) return notFound(res, req.originalUrl);
       accounts.setBan(account, null);
-      log("Core", `Unbanned the account ${account.displayName} (admin panel)`);
+      log("STAR", `Unbanned the account ${account.displayName} (admin panel)`);
       return res.json({ unbanned: id });
     }
     const ban = bans?.remove(id);
     if (!ban) return notFound(res, req.originalUrl);
-    log("Core", `Lifted the ${ban.type === "ip" ? `IP ban of ${ban.value}` : `hardware ban of ${ban.value.slice(0, 12)}…`}${ban.displayName ? ` (${ban.displayName})` : ""} (admin panel)`);
+    log("STAR", `Lifted the ${ban.type === "ip" ? `IP ban of ${ban.value}` : `hardware ban of ${ban.value.slice(0, 12)}…`}${ban.displayName ? ` (${ban.displayName})` : ""} (admin panel)`);
     res.json({ unbanned: id });
   });
 
@@ -1302,7 +1302,7 @@ export function adminRoutes(context) {
   router.post("/admin/api/accounts/:accountId/unban", (req, res) => {
     const account = accounts.get(req.params.accountId);
     if (!account) return notFound(res, req.originalUrl);
-    if (account.banned) log("Core", `Unbanned the account ${account.displayName} (admin panel)`);
+    if (account.banned) log("STAR", `Unbanned the account ${account.displayName} (admin panel)`);
     accounts.setBan(account, null);
     res.json(details(account));
   });

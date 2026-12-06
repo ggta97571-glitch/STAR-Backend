@@ -19,7 +19,7 @@ export function backupAdminRoutes(context) {
   const { adminAuth, settings, dataDir, backups } = context;
   const router = express.Router();
   router.use("/admin/api/backup", createAdminGate({ adminAuth, settings }));
-  const record = (req, message) => log("Core", `${message} (admin panel, ${req.adminUser?.username ?? "admin"})`);
+  const record = (req, message) => log("STAR", `${message} (admin panel, ${req.adminUser?.username ?? "admin"})`);
   const withTls = (req) => req.query.tls === "1" || req.body?.tls === true;
 
   const overview = () => ({

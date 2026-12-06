@@ -14,7 +14,7 @@ export function createLocalTls(dataDir) {
         state = { ...set, rootThumbprint: thumbprint(set.rootCert) };
         return state;
       }, (error) => {
-        log("Core", `Couldn't make the local https certificate (${error.message}): serving plain http only`);
+        log("STAR", `Couldn't make the local https certificate (${error.message}): serving plain http only`);
         return null;
       });
       return loading;
@@ -39,7 +39,7 @@ let lastRefusal = 0;
 export function reportRefusal(reason, now = Date.now()) {
   if (now - lastRefusal < refusalLogMs) return false;
   lastRefusal = now;
-  log("Core", `An https connection to this backend was dropped before it asked for a page (${reason}). That is what the `
+  log("STAR", `An https connection to this backend was dropped before it asked for a page (${reason}). That is what the `
     + "game's purchase browser does when it doesn't trust this backend's certificate: in the launcher, open Settings → "
     + "Backend → Local https and press the trust button (it must say \"Trusted\"), then try the purchase again");
   return true;

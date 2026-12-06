@@ -29,7 +29,7 @@ function refuseBan(res, refusal) {
 // 🟡 Core's own: the admin panel's Require hardware ID is on and neither this request (Core's launcher's
 // X-Core-Hardware-Id) nor an earlier launcher login gave the account a machine id.
 function hardwareIdRequired(res, req, who) {
-  log("Core", `Refused ${who}'s login from ${requestAddress(req)}: no hardware ID (admin panel, Require hardware ID)`);
+  log("STAR", `Refused ${who}'s login from ${requestAddress(req)}: no hardware ID (admin panel, Require hardware ID)`);
   sendError(res, 403, "errors.com.epicgames.account.hardware_id_required",
     "This server requires Core's launcher: log in through an up-to-date Core launcher.");
 }
@@ -45,7 +45,7 @@ function invalidGrant(res, message) {
 const hostingAllowed = (req, settings) => allowsHosting(requestAddress(req), settings?.get?.().allowedHostingIps ?? defaultHostingIps);
 
 function notHostingIp(res, req, what) {
-  log("Core", `Refused ${what} from ${requestAddress(req)}: not this PC or a Trusted Hosting IP (admin panel, Settings)`);
+  log("STAR", `Refused ${what} from ${requestAddress(req)}: not this PC or a Trusted Hosting IP (admin panel, Settings)`);
   sendError(res, 403, "errors.com.epicgames.account.oauth.unauthorized_client",
     `This IP address is not authorized to ${what}. Add it to the admin panel's Trusted Hosting IPs to host from it.`);
 }
@@ -58,7 +58,7 @@ function refusesBuild(res, settings, login) {
   const allowedBuilds = settings?.get?.().allowedBuilds ?? null;
   const changelist = currentBuild();
   if (allowsBuild(allowedBuilds, changelist)) return false;
-  log("Core", `Refused ${login}'s login on Fortnite ${buildName(changelist)}: not an allowed build (admin panel, Settings)`);
+  log("STAR", `Refused ${login}'s login on Fortnite ${buildName(changelist)}: not an allowed build (admin panel, Settings)`);
   buildNotAllowed(res, allowedBuilds, changelist);
   return true;
 }
@@ -126,7 +126,7 @@ export function oauthRoutes({ accounts, bans, tokens, settings, resetTokens, exc
         // A banned address or machine (#390) is refused before any password is checked or account made.
         const earlyBan = banOf(req, null);
         if (earlyBan) {
-          log("Core", `Refused ${displayName}'s login from ${requestAddress(req)}: ${bans.describe(earlyBan.ban)}`);
+          log("STAR", `Refused ${displayName}'s login from ${requestAddress(req)}: ${bans.describe(earlyBan.ban)}`);
           return refuseBan(res, earlyBan);
         }
 
@@ -197,7 +197,7 @@ export function oauthRoutes({ accounts, bans, tokens, settings, resetTokens, exc
         if (hwidLockEnabled && account.hardware?.hash) {
           const currentHwid = requestHardware(req);
           if (currentHwid && currentHwid !== account.hardware.hash) {
-            log("Core", `Refused ${displayName}'s login from ${requestAddress(req)}: HWID mismatch (account locked to different machine)`);
+            log("STAR", `Refused ${displayName}'s login from ${requestAddress(req)}: HWID mismatch (account locked to different machine)`);
             return sendError(res, 403, "errors.com.epicgames.account.device_not_allowed",
               "This account is locked to a different device. Please contact the server administrator if you need to move your account.");
           }

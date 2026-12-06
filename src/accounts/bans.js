@@ -101,7 +101,7 @@ export function createBanStore(dataDir) {
     const ended = state.bans.filter((ban) => !isActiveBan(ban, now));
     if (!ended.length) return;
     state.bans = state.bans.filter((ban) => isActiveBan(ban, now));
-    for (const ban of ended) log("Core", `${describe(ban)} ended (it ran until ${ban.until})`);
+    for (const ban of ended) log("STAR", `${describe(ban)} ended (it ran until ${ban.until})`);
     save();
   }
 
@@ -158,7 +158,7 @@ export function createBanStore(dataDir) {
 export function playerBan({ accounts, bans, account, address, hardwareHash, now = Date.now() }) {
   if (account?.banned) {
     if (isActiveBan(account.banned, now)) return { kind: "account", ban: account.banned };
-    log("Core", `${account.displayName}'s temporary ban ended (it ran until ${account.banned.until})`);
+    log("STAR", `${account.displayName}'s temporary ban ended (it ran until ${account.banned.until})`);
     accounts.setBan(account, null);
   }
   if (!bans) return null;

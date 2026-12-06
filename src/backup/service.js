@@ -169,13 +169,13 @@ export function createBackupService(dataDir, { now = () => new Date(), timers = 
         try {
           const made = await create({ kind: "auto" });
           const removed = prune();
-          write("Core", `Automatic backup ${made.name} written${removed.length ? `, ${removed.length} older one(s) removed` : ""}`);
+          write("STAR", `Automatic backup ${made.name} written${removed.length ? `, ${removed.length} older one(s) removed` : ""}`);
         } finally {
           running = false;
         }
       }
     } catch (error) {
-      write("Core", `Automatic backup failed: ${error.message}`);
+      write("STAR", `Automatic backup failed: ${error.message}`);
     }
     arm(schedule().intervalHours * 3600 * 1000);
   }
@@ -234,7 +234,7 @@ export async function applyPendingRestore(dataDir, { now = () => new Date(), wri
   const meta = readJson(metaFile);
   const service = createBackupService(dataDir, { now, write });
   const before = await service.create({ kind: "prerestore", tls: meta.tls });
-  write("Core", `Restoring ${meta.source} (${meta.files} files); the data before it is in backups/${before.name}`);
+  write("STAR", `Restoring ${meta.source} (${meta.files} files); the data before it is in backups/${before.name}`);
 
   const content = path.join(staging, "data");
   const old = path.join(dataDir, ".restore-old");
@@ -259,12 +259,12 @@ export async function applyPendingRestore(dataDir, { now = () => new Date(), wri
     for (const name of moved) fs.renameSync(path.join(old, name), path.join(dataDir, name));
     fs.rmSync(staging, { recursive: true, force: true });
     fs.rmSync(old, { recursive: true, force: true });
-    write("Core", `Restore failed, the data is as it was: ${error.message}`);
+    write("STAR", `Restore failed, the data is as it was: ${error.message}`);
     return null;
   }
   fs.rmSync(old, { recursive: true, force: true });
   fs.rmSync(staging, { recursive: true, force: true });
-  write("Core", `Restore of ${meta.source} done`);
+  write("STAR", `Restore of ${meta.source} done`);
   return meta;
 }
 

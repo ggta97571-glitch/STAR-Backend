@@ -58,7 +58,7 @@ import { playlistImagesFor, playlistInformationFor } from "./playlistimages.js";
 // owners. Battle Royale's tag and the description below the buttons (GetFullDescription) are read as before.
 export const defaultBattleRoyaleNews = {
   title: "Battle Royale - {version}",
-  body: "Welcome to Battle Royale on Core!"
+  body: "Welcome to Battle Royale on STAR!"
 };
 
 // Save the World's "New Updates" popup (the message of the day) read nothing on any build, so it showed its header and art
@@ -68,12 +68,12 @@ export const defaultBattleRoyaleNews = {
 // {title, body, image, hidden}. Core serves both, from the host's "saveTheWorldNews": {"title": ..., "body": ...} or this.
 export const defaultSaveTheWorldNews = {
   title: "Welcome to Save the World",
-  body: "Welcome, Commander, to Save the World on Core!"
+  body: "Welcome, Commander, to Save the World on STAR!"
 };
 
 export const defaultLoginMessage = {
   title: "v{version}",
-  body: "Welcome to Fortnite on Core!"
+  body: "Welcome to Fortnite on STAR!"
 };
 
 const saveTheWorldSelect = { message: { title: "Co-op PvE", body: "Cooperative PvE storm-fighting adventure!" } };
@@ -143,7 +143,7 @@ export const subgameSelectImagesFor = (changelist) => subgameSelectImages[season
 // A build Core doesn't know shows its changelist ("CL-3807424", without the "v"), and a request naming none "Core".
 function messageOf(configured, fallback, changelist) {
   const version = versionOf(changelist);
-  const label = version ?? (/^\d+$/.test(changelist ?? "") ? `CL-${changelist}` : "Core");
+  const label = version ?? (/^\d+$/.test(changelist ?? "") ? `CL-${changelist}` : "STAR");
   const text = (value) => String(value).replaceAll("v{version}", version ? `v${version}` : label).replaceAll("{version}", label);
   return { title: text(configured?.title ?? fallback.title), body: text(configured?.body ?? fallback.body) };
 }
