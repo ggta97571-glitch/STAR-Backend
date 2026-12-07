@@ -71,7 +71,7 @@ import { convertLeftoverStormTickets } from "../events/stormllamas.js";
 import { arenaDivisionHypeValue, arenaScoringValue, defaultArenaDivisionHype, defaultArenaScoring, maxArenaPoints, defaultBots, defaultEvents, defaultMatchmakingModes, defaultServerLimits, defaultWarmupSeconds, maxArenaDivisionHype, maxSidebarWidth, minSidebarWidth, sidebarWidthValue } from "../settings/store.js";
 import { calendarCacheMinutes } from "../services/fortnite/calendar.js";
 import { defaultBattlePass, enrichedMilestones } from "../battlepass/season1.js";
-import { bundleTiers, seasonPassConfig, seasonTiers, tierPrice } from "../battlepass/season2.js";
+import { bundleTiers, seasonPassConfig, seasonTiers, tierPrice, seasonFreeToken } from "../battlepass/season2.js";
 import { battlePassSeasons, resetBattlePass } from "../battlepass/reset.js";
 import { buildOfSeason, givenVariantTokens, inProfileSeason, profileSeason } from "../profiles/seasons.js";
 import { brokenChallenges, challengeModes, challengesAllUnlocked, challengeWeekCount, completeBrokenChallenges, eventChallengeModes, eventDaySchedules, eventPlan,
@@ -1006,6 +1006,42 @@ export function adminRoutes(context) {
     const shopGrant = grantShopCosmetics(session, soldCosmeticIds(settings?.get?.()?.itemShop));
     profiles.save(session.profile("athena").profile);
     return { shopGrant };
+  }));
+
+  // STAR: Grant Season 2 Battle Pass cosmetics (all skins, emotes, loading screens from Season 2)
+  router.post("/admin/api/accounts/:accountId/grant-season2", change(({ session }) => {
+    const athena = session.profile("athena").profile;
+    const season2Grants = [];
+    // Grant Season 2 Battle Pass (set the flag)
+    athena.stats.attributes.favorite_battlepass = season2FreeToken;
+    // Grant all Season 2 cosmetics from the battle pass
+    for (const tier of seasonTiers) {
+      if (tier.reward) {
+        const result = grantCosmetic(session, tier.reward, "battlepass");
+        if (result === "granted") season2Grants.push(tier.reward);
+      }
+    }
+    profiles.save(athena);
+    return { season2Grants, count: season2Grants.length };
+  }));
+
+  // STAR: Grant media role (10k V-Bucks + Twitch Prime packs + OG bundle)
+  router.post("/admin/api/accounts/:accountId/grant-media-role", change(({ session }) => {
+    const athena = session.profile("athena").profile;
+    const common = session.profile("common_core").profile;
+    // Grant 10,000 V-Bucks (using complimentary currency)
+    const vbucksGrant = 10000;
+    const mtxId = "currency:mtxcomplimentary";
+    common.currency[mtxId] = (common.currency[mtxId] || 0) + vbucksGrant;
+    // Grant Twitch Prime pack cosmetics
+    for (const cosmeticId of creatorTwitchPrimePacks) {
+      grantCosmetic(session, cosmeticId, "media");
+    }
+    // Grant styles for cosmetics
+    grantLockerStyles(session);
+    profiles.save(athena);
+    profiles.save(common);
+    return { vbucksGrant, cosmeticsGranted: creatorTwitchPrimePacks.length };
   }));
 
   // {build, templateIds}: takes those of the build's cosmetics the account owns out of its locker (Core-Backend #159), the
