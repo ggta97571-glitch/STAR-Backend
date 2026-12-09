@@ -21,7 +21,7 @@ import { invalidPingServers, maxPingServers } from "../matchmaking/qos.js";
 import { regionLabels, regionList, serverRegionCodes } from "../matchmaking/regions.js";
 import { alertsRemaining, clearedAlertRecord, emptyAlertRecord, withQuotaSlots } from "../profiles/alerts.js";
 import { fullLockerState, grantCosmetic, grantFullLocker, grantLockerStyles, grantShopCosmetics, lockerCosmeticId, lockerCosmetics, maxSeasonLevel, ownsCosmetic, removeFullLocker,
-  removeLockerCosmetic, removeLockerStyles, setSeasonLevel, settleOriginalOwnerMark } from "../profiles/athena.js";
+  creatorPackCosmetics, removeLockerCosmetic, removeLockerStyles, seasonRewardFunctions, setSeasonLevel, settleOriginalOwnerMark, twitchPrimeCosmetics } from "../profiles/athena.js";
 import { levelRest, restBalance, restValue } from "../profiles/boosts.js";
 import { hasOriginalOwnerStyles, originalOwnerStyles, originalOwnerTokens } from "../profiles/challenges.js";
 import { foundersEditionOf, foundersEditions, setFoundersEdition } from "../profiles/founders.js";
@@ -71,9 +71,9 @@ import { convertLeftoverStormTickets } from "../events/stormllamas.js";
 import { arenaDivisionHypeValue, arenaScoringValue, defaultArenaDivisionHype, defaultArenaScoring, maxArenaPoints, defaultBots, defaultEvents, defaultMatchmakingModes, defaultServerLimits, defaultWarmupSeconds, maxArenaDivisionHype, maxSidebarWidth, minSidebarWidth, sidebarWidthValue } from "../settings/store.js";
 import { calendarCacheMinutes } from "../services/fortnite/calendar.js";
 import { defaultBattlePass, enrichedMilestones } from "../battlepass/season1.js";
-import { bundleTiers, seasonPassConfig, seasonTiers, tierPrice, seasonFreeToken } from "../battlepass/season2.js";
+import { bundleTiers, seasonPassConfig, seasonTiers, tierPrice } from "../battlepass/season2.js";
 import { battlePassSeasons, resetBattlePass } from "../battlepass/reset.js";
-import { buildOfSeason, givenVariantTokens, inProfileSeason, profileSeason } from "../profiles/seasons.js";
+import { buildOfSeason, buyTiers, givenVariantTokens, inProfileSeason, lastTier, profileSeason } from "../profiles/seasons.js";
 import { brokenChallenges, challengeModes, challengesAllUnlocked, challengeWeekCount, completeBrokenChallenges, eventChallengeModes, eventDaySchedules, eventPlan,
   previewPlan, timeOnly, weekPlan } from "../profiles/challenges.js";
 
@@ -575,7 +575,8 @@ export function adminRoutes(context) {
 
   // Core's gameservers sign in as accounts too (CoreServer{n}, CoreServer-<PC>-{n}): they aren't players, so the panel's
   // counts, online list, recent logins and account list leave them out (Core-Backend #137).
-  const isPlayer = (account) => !isServerAccountName(account.displayName);
+  // STAR: Show all accounts including server accounts for owner visibility
+  const isPlayer = (account) => true;
 
   router.get("/admin/api/overview", (req, res) => {
     const list = accounts.list().filter(isPlayer);
@@ -1008,40 +1009,41 @@ export function adminRoutes(context) {
     return { shopGrant };
   }));
 
-  // STAR: Grant Season 2 Battle Pass cosmetics (all skins, emotes, loading screens from Season 2)
-  router.post("/admin/api/accounts/:accountId/grant-season2", change(({ session }) => {
-    const athena = session.profile("athena").profile;
-    const season2Grants = [];
-    // Grant Season 2 Battle Pass (set the flag)
-    athena.stats.attributes.favorite_battlepass = seasonFreeToken();
-    // Grant all Season 2 cosmetics from the battle pass
-    for (const tier of seasonTiers) {
-      if (tier.reward) {
-        const result = grantCosmetic(session, tier.reward, "battlepass");
-        if (result === "granted") season2Grants.push(tier.reward);
+  // STAR: Grant the season's Battle Pass (the panel's "Give Old Battle Passes": book_purchased, every tier, and what
+  // settling the rewards gives — the pass's skins, emotes, pickaxes, gliders and loading screens). The request names no
+  // build, so the work runs in the profile's own season's data (profiles/seasons.js inProfileSeason).
+  router.post("/admin/api/accounts/:accountId/grant-season2", change(({ res, session }) => {
+    const { profile } = session.profile("athena");
+    return inProfileSeason(profile, () => {
+      const last = lastTier();
+      if (!last) return invalid(res, `Season ${profileSeason(profile)} has no Battle Pass to grant`);
+      session.profile("athena").setStat("book_purchased", true);
+      buyTiers(session, last, seasonRewardFunctions());
+      // Whatever the settle didn't reach (a season the profile isn't on) still lands in the locker directly.
+      const granted = [];
+      for (const tier of seasonTiers()) {
+        for (const reward of tier.paid ?? []) {
+          if (grantCosmetic(session, reward.templateId)) granted.push(reward.templateId);
+        }
       }
-    }
-    profiles.save(athena);
-    return { season2Grants, count: season2Grants.length };
+      return { season2Grants: granted, count: granted.length };
+    });
   }));
 
-  // STAR: Grant media role (10k V-Bucks + Twitch Prime packs + OG bundle)
+  // STAR: Grant media role (10k V-Bucks + the Twitch Prime packs' cosmetics + styles for what the locker holds).
   router.post("/admin/api/accounts/:accountId/grant-media-role", change(({ session }) => {
-    const athena = session.profile("athena").profile;
-    const common = session.profile("common_core").profile;
-    // Grant 10,000 V-Bucks (using complimentary currency)
     const vbucksGrant = 10000;
-    const mtxId = "currency:mtxcomplimentary";
-    common.currency[mtxId] = (common.currency[mtxId] || 0) + vbucksGrant;
-    // Grant Twitch Prime pack cosmetics
-    for (const cosmeticId of creatorTwitchPrimePacks) {
-      grantCosmetic(session, cosmeticId, "media");
+    grantItem(session, "Currency:mtxcomplimentary", vbucksGrant);
+    // The packs as the locker grants them, the admin switches aside: Season 3's Twitch Prime pack and the creator
+    // packs, each only as far as this build's cosmetics have them.
+    const on = { twitchPrimePack: () => true, creatorTwitchPrimePacks: () => true };
+    const cosmetics = [...new Set([...twitchPrimeCosmetics(on), ...creatorPackCosmetics(session.profile("athena").profile, on)])];
+    let cosmeticsGranted = 0;
+    for (const templateId of cosmetics) {
+      if (grantCosmetic(session, templateId)) cosmeticsGranted++;
     }
-    // Grant styles for cosmetics
     grantLockerStyles(session);
-    profiles.save(athena);
-    profiles.save(common);
-    return { vbucksGrant, cosmeticsGranted: creatorTwitchPrimePacks.length };
+    return { vbucksGrant, cosmeticsGranted };
   }));
 
   // {build, templateIds}: takes those of the build's cosmetics the account owns out of its locker (Core-Backend #159), the

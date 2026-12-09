@@ -31,7 +31,7 @@ function refuseBan(res, refusal) {
 function hardwareIdRequired(res, req, who) {
   log("STAR", `Refused ${who}'s login from ${requestAddress(req)}: no hardware ID (admin panel, Require hardware ID)`);
   sendError(res, 403, "errors.com.epicgames.account.hardware_id_required",
-    "This server requires Core's launcher: log in through an up-to-date Core launcher.");
+    "This server requires STAR's launcher: log in through an up-to-date STAR launcher.");
 }
 
 function invalidGrant(res, message) {
@@ -137,7 +137,7 @@ export function oauthRoutes({ accounts, bans, tokens, settings, resetTokens, exc
         }
 
         // An email sign-in always needs the account's own password, whatever requirePassword says: an account without one
-        // (which a username and the launcher's "Core" reach when passwords aren't required) isn't reachable by its email.
+        // (which a username and the launcher's default password reach when passwords aren't required) isn't reachable by its email.
         // Either failure answers the same, so a guess learns nothing about the account.
         if (byEmail && !(account.password && await verifyPassword(String(body.password ?? ""), account.password))) {
           failureTracker.recordFailure(req);

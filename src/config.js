@@ -7,10 +7,10 @@ const defaults = {
   dataDir: "data",
   // The UDP port the game's QoS region pings are answered on (matchmaking/qos.js, Core-Backend #123): Epic's, 22222. 0: none.
   qosPingPort: 22222,
-  // Admin panel password (STAR feature): Default password for security. Change in production.
-  adminPassword: "STARAdmin2024!",
-  // STAR feature: Lock accounts to HWID for security (prevent account sharing)
-  hwidAccountLock: true,
+  // Admin panel password (STAR feature): Disabled for local-only access
+  adminPassword: "",
+  // STAR feature: Lock accounts to HWID for security (prevent account sharing) - disabled for owner convenience
+  hwidAccountLock: false,
   // STAR v1.1: Session timeout in hours (0 = never expire). Default 30 days for security.
   sessionTimeoutHours: 720
 };
