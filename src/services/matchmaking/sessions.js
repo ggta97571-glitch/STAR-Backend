@@ -6,6 +6,7 @@ import { log } from "../../log.js";
 import { createDemand, mergeDemand } from "../../matchmaking/demand.js";
 import { regionAllowsAddress, regionName, regionOf } from "../../matchmaking/regions.js";
 import { managesSession, sessionJson, sessionSummary } from "../../matchmaking/sessions.js";
+import { getPlaylistStatistics } from "../../matchmaking/playlist-stats.js";
 import { allowsHosting, defaultHostingIps, isLoopback, normalizeAddress, requestAddress } from "../../network.js";
 
 // OnlineSubsystemMcp's session API, with the verbs the Cert build sends (FOnlineSessionMcp, Session-Plan §5): servers
@@ -197,6 +198,14 @@ export function sessionRoutes({ tokens, sessions, matchmaker, network, settings,
   router.get("/core/api/demand", (req, res) => {
     if (!allowsHosting(requestAddress(req), hostingIps(settings))) return notHosting(res, req, "list the builds waiting for a server");
     res.json(mergeDemand(matchmaker?.waitingBuilds?.() ?? [], demand.list()));
+  });
+
+  // v1.2: Playlist statistics for the launcher's Playlist Statistics tab. Shows player counts and active matches
+  // per playlist/mode for Battle Royale and Save the World. Read by the same PCs as the session listing.
+  router.get("/core/api/playlist-stats", (req, res) => {
+    if (!allowsHosting(requestAddress(req), hostingIps(settings))) return notHosting(res, req, "list playlist statistics");
+    const stats = getPlaylistStatistics(sessions.list());
+    res.json(stats);
   });
 
   return router;
