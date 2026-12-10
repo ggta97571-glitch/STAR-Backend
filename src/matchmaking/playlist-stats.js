@@ -114,93 +114,78 @@ export function getPlaylistStatistics(sessions) {
       playlists: {}
     }
   };
-  
+
+  const resolvePlaylist = (session) => {
+    const attrs = session.attributes ?? {};
+    const gameMode = String(attrs.GAMEMODE_s ?? session.gameMode ?? "");
+    const rawPlaylist = String(
+      attrs.PLAYLISTNAME_s ?? attrs.PLAYLISTID_i ?? attrs.MATCHMAKINGPOOL_s ?? ""
+    ).trim();
+    const combined = `${gameMode} ${rawPlaylist}`.toLowerCase();
+
+    const isBattleRoyale =
+      combined.includes("athena") ||
+      combined.includes("playlist_") ||
+      combined.includes("battleroyale") ||
+      combined.includes("50v50") ||
+      combined.includes("solo") ||
+      combined.includes("duo") ||
+      combined.includes("squad");
+
+    if (!isBattleRoyale) {
+      return { modeType: "Save the World", playlistName: "Save the World" };
+    }
+
+    if (combined.includes("defaultsolo") || rawPlaylist === "2") return { modeType: "Battle Royale", playlistName: "Solo" };
+    if (combined.includes("defaultduo") || rawPlaylist === "10") return { modeType: "Battle Royale", playlistName: "Duo" };
+    if (combined.includes("defaultsquad") || rawPlaylist === "9") return { modeType: "Battle Royale", playlistName: "Squad" };
+    if (combined.includes("50v50") || rawPlaylist === "11" || rawPlaylist === "50") return { modeType: "Battle Royale", playlistName: "50v50" };
+
+    const idMatch = combined.match(/playlist_(\w+)/i) ?? rawPlaylist.match(/^(\d+)$/);
+    const mapped = idMatch ? playlistNames[idMatch[1].toLowerCase()] : null;
+    return { modeType: "Battle Royale", playlistName: mapped || rawPlaylist || "Solo" };
+  };
+
   // Aggregate by session
-  for (const session of sessions) {
-    const gameMode = session.attributes?.GAMEMODE_s ?? "";
-    const currentPlayers = session.currentPlayers ?? 0;
-    const isReady = session.started && !session.ended;
-    
-    // Determine mode type
-    let modeType = "Battle Royale";
-    if (gameMode.toLowerCase().includes("savetheworld") || 
-        gameMode.toLowerCase().includes("stw") ||
-        gameMode.toLowerCase().includes("save the world")) {
-      modeType = "Save the World";
+  for (const session of sessions ?? []) {
+    const currentPlayers = Array.isArray(session.publicPlayers)
+      ? session.publicPlayers.length
+      : (session.currentPlayers ?? 0);
+    const isReady = Boolean(session.started);
+    const { modeType, playlistName } = resolvePlaylist(session);
+
+    const bucket = modeType === "Battle Royale" ? stats.battleRoyale : stats.saveTheWorld;
+    bucket.totalPlayers += currentPlayers;
+    if (isReady) bucket.activeMatches++;
+
+    if (!bucket.playlists[playlistName]) {
+      bucket.playlists[playlistName] = {
+        modeName: playlistName,
+        modeType,
+        queueCount: 0,
+        activeMatches: 0,
+        totalPlayers: 0,
+        statusText: "Waiting",
+        statusBrush: "#FFA500",
+        statusDotColor: "#FFA500"
+      };
     }
-    
-    // Extract playlist ID from gameMode if possible
-    // GameMode format varies by build, but often includes playlist info
-    let playlistId = "default";
-    let playlistName = gameMode || "Unknown";
-    
-    // Try to extract playlist ID from common patterns
-    const playlistMatch = gameMode.match(/playlist_(\w+)/i);
-    if (playlistMatch) {
-      playlistId = playlistMatch[1].toLowerCase();
-      playlistName = playlistNames[playlistId] || gameMode;
-    }
-    
-    // Update aggregate stats
-    if (modeType === "Battle Royale") {
-      stats.battleRoyale.totalPlayers += currentPlayers;
-      if (isReady) stats.battleRoyale.activeMatches++;
-      
-      if (!stats.battleRoyale.playlists[playlistName]) {
-        stats.battleRoyale.playlists[playlistName] = {
-          modeName: playlistName,
-          modeType: "Battle Royale",
-          queueCount: 0,
-          activeMatches: 0,
-          totalPlayers: 0,
-          statusText: "Waiting",
-          statusBrush: "#FFA500",
-          statusDotColor: "#FFA500"
-        };
-      }
-      
-      stats.battleRoyale.playlists[playlistName].totalPlayers += currentPlayers;
-      if (isReady) stats.battleRoyale.playlists[playlistName].activeMatches++;
-      
-      // Update status based on activity
-      if (currentPlayers > 0) {
-        stats.battleRoyale.playlists[playlistName].statusText = "Active";
-        stats.battleRoyale.playlists[playlistName].statusBrush = "#4CAF50";
-        stats.battleRoyale.playlists[playlistName].statusDotColor = "#4CAF50";
-      }
-    } else {
-      stats.saveTheWorld.totalPlayers += currentPlayers;
-      if (isReady) stats.saveTheWorld.activeMatches++;
-      
-      if (!stats.saveTheWorld.playlists[playlistName]) {
-        stats.saveTheWorld.playlists[playlistName] = {
-          modeName: playlistName,
-          modeType: "Save the World",
-          queueCount: 0,
-          activeMatches: 0,
-          totalPlayers: 0,
-          statusText: "Waiting",
-          statusBrush: "#FFA500",
-          statusDotColor: "#FFA500"
-        };
-      }
-      
-      stats.saveTheWorld.playlists[playlistName].totalPlayers += currentPlayers;
-      if (isReady) stats.saveTheWorld.playlists[playlistName].activeMatches++;
-      
-      // Update status based on activity
-      if (currentPlayers > 0) {
-        stats.saveTheWorld.playlists[playlistName].statusText = "Active";
-        stats.saveTheWorld.playlists[playlistName].statusBrush = "#4CAF50";
-        stats.saveTheWorld.playlists[playlistName].statusDotColor = "#4CAF50";
-      }
+
+    const entry = bucket.playlists[playlistName];
+    entry.totalPlayers += currentPlayers;
+    if (isReady) entry.activeMatches++;
+
+    if (currentPlayers > 0 || isReady) {
+      entry.statusText = currentPlayers > 0 ? "Active" : "Ready";
+      entry.statusBrush = "#4CAF50";
+      entry.statusDotColor = "#4CAF50";
     }
   }
-  
+
   // Convert playlists object to array
   stats.battleRoyale.playlists = Object.values(stats.battleRoyale.playlists);
   stats.saveTheWorld.playlists = Object.values(stats.saveTheWorld.playlists);
-  
+
   return stats;
 }
 
