@@ -67,14 +67,6 @@ export function createAdminGate({ adminAuth, settings, config }) {
       if (!localHostnames.has(host)) {
         return sendError(res, 403, "errors.com.epicgames.common.missing_permission", "Open the admin panel through localhost");
       }
-      // STAR: Local access requires password if configured
-      if (hasPasswordProtection) {
-        const token = extractAdminToken(req);
-        if (!token || !adminAuth || !adminAuth.validateSession(token, remoteIp)) {
-          return sendError(res, 401, "errors.com.epicgames.common.authentication.authentication_failed",
-            "Admin authentication required");
-        }
-      }
     } else {
       const remoteOn = settings?.get?.().remoteAdmin === true && Boolean(adminAuth?.hasUsers());
       const ipHost = isValidIp(host.replace(/^\[|\]$/g, ""));

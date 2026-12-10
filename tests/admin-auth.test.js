@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createAdminAuthStore, normalizeIp, isValidIp, parseCookies, ADMIN_COOKIE_NAME } from "../src/admin/auth.js";
+import { createAdminGate } from "../src/admin/local.js";
 import { startBackend, send } from "./helpers.js";
 import { createServer } from "../src/server.js";
 import { once } from "node:events";
@@ -479,5 +480,67 @@ test("admin HTTP routes: brute force lockout returns HTTP 429 with Retry-After",
     assert.ok(sixth.body.retryAfter > 0);
   } finally {
     backend.close();
+  }
+});
+
+test("createAdminGate: local adminPassword allows sign-in paths while protecting admin routes", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "admin-gate-local-"));
+  try {
+    const adminAuth = createAdminAuthStore(tmpDir);
+    const user = await adminAuth.addUser({ username: "localadmin", password: "ValidPassword123!" });
+    const session = adminAuth.issueSession(user, "127.0.0.1");
+    const requireAdmin = createAdminGate({
+      adminAuth,
+      settings: { get: () => ({ remoteAdmin: false }) },
+      config: { adminPassword: "Secret!" }
+    });
+
+    const invoke = (method, baseUrl, reqPath, headers = {}) => {
+      let nextCalled = false;
+      let statusCode = 200;
+      let body = null;
+      const responseHeaders = {};
+      const req = {
+        method,
+        baseUrl,
+        path: reqPath,
+        hostname: "127.0.0.1",
+        headers: { host: "127.0.0.1:5595", ...headers },
+        socket: { remoteAddress: "127.0.0.1" },
+        is: (type) => String(headers["content-type"] ?? "").includes(type)
+      };
+      const res = {
+        append(name, value) { responseHeaders[name.toLowerCase()] = value; },
+        status(code) { statusCode = code; return this; },
+        json(payload) { body = payload; return this; }
+      };
+      requireAdmin(req, res, () => { nextCalled = true; });
+      return { nextCalled, statusCode, body, req, responseHeaders };
+    };
+
+    // Sign-in paths must be reachable locally even when adminPassword is set
+    assert.equal(invoke("GET", "/admin", "").nextCalled, true);
+    assert.equal(invoke("GET", "/admin", "/api/auth/me").nextCalled, true);
+    assert.equal(
+      invoke("POST", "/admin", "/api/auth/login", {
+        "content-type": "application/json",
+        origin: "http://127.0.0.1:5595"
+      }).nextCalled,
+      true
+    );
+
+    // Protected admin routes must still reject unauthenticated local requests
+    const unauth = invoke("GET", "/admin", "/api/admin-users");
+    assert.equal(unauth.nextCalled, false);
+    assert.equal(unauth.statusCode, 401);
+
+    // Authenticated requests must pass
+    const authed = invoke("GET", "/admin", "/api/admin-users", {
+      authorization: `Bearer ${session.token}`
+    });
+    assert.equal(authed.nextCalled, true);
+    assert.equal(authed.req.adminUser.username, "localadmin");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
